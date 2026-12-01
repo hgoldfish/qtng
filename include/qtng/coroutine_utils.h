@@ -8,6 +8,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -113,10 +114,13 @@ T callInThread(std::function<T(ARG1, Args...)> func, ARG1 arg1, Args... args)
 // Wait for a std::thread to finish without blocking the event loop: the join
 // is performed on a worker thread (via callInThread) while the calling coroutine
 // yields on an Event. Returns true if the thread was joinable and has finished.
+// Throws std::runtime_error when called without an event loop on this thread:
+// the join would be posted to a loop that is never driven.
 bool waitThread(std::thread &thread);
 #endif
 
 #if defined(NG_OS_UNIX) || defined(NG_OS_WIN)
+// Same event-loop precondition as waitThread(); throws std::runtime_error otherwise.
 bool waitProcessPid(std::int64_t pid);
 #endif
 
@@ -212,22 +216,36 @@ public:
     {
         CoroutineGroup operations;
         std::shared_ptr<std::vector<T>> result = std::make_shared<std::vector<T>>();
+        std::shared_ptr<std::exception_ptr> error = std::make_shared<std::exception_ptr>();
         std::shared_ptr<Semaphore> semaphore = std::make_shared<Semaphore>(chunk);
         for (size_t i = 0; i < l.size(); ++i) {
             result->push_back(T());
             S s = l[i];
             semaphore->tryAcquire();
-            operations.spawn([func, s, result, i, semaphore] {
+            operations.spawn([func, s, result, error, i, semaphore] {
                 try {
                     (*result)[i] = func(s);
-                    semaphore->release();
-                } catch (...) {
+                } catch (const CoroutineException &) {
+                    // A killed child is not a failed task: hand the kill signal back to the runner,
+                    // which is the only place that knows how to stop a coroutine. Carrying it out
+                    // to the caller would make an unrelated coroutine look killed.
                     semaphore->release();
                     throw;
+                } catch (...) {
+                    if (!*error) {
+                        *error = std::current_exception();
+                    }
                 }
+                semaphore->release();
             });
         }
         operations.joinall();
+        // A coroutine runner swallows whatever escapes a coroutine, so a rethrow in here would
+        // vanish and leave the caller with T(). Carry the first failure out instead; the rest of
+        // the items still run.
+        if (*error) {
+            std::rethrow_exception(*error);
+        }
         return *result;
     }
 
@@ -235,21 +253,30 @@ public:
     static void each(std::function<void(S)> func, const std::vector<S> &l, int chunk = INT16_MAX)
     {
         CoroutineGroup operations;
+        std::shared_ptr<std::exception_ptr> error = std::make_shared<std::exception_ptr>();
         std::shared_ptr<Semaphore> semaphore = std::make_shared<Semaphore>(chunk);
         for (size_t i = 0; i < l.size(); ++i) {
             semaphore->tryAcquire();
             S s = l[i];
-            operations.spawn([func, s, semaphore] {
+            operations.spawn([func, s, error, semaphore] {
                 try {
                     func(s);
-                    semaphore->release();
-                } catch (...) {
+                } catch (const CoroutineException &) {
+                    // Same as map(): a killed child belongs to the runner, not to the caller.
                     semaphore->release();
                     throw;
+                } catch (...) {
+                    if (!*error) {
+                        *error = std::current_exception();
+                    }
                 }
+                semaphore->release();
             });
         }
         operations.joinall();
+        if (*error) {
+            std::rethrow_exception(*error);
+        }
     }
 
     template<typename T, typename S>
@@ -325,6 +352,14 @@ public:
     ThreadPool(int threads = 0);
     ~ThreadPool();
 
+    // map / each / apply / call / spawn must be invoked from a thread that has an event loop,
+    // and never from the loop coroutine itself: completion is posted back to the submitting
+    // loop. call / map / each / apply throw std::runtime_error on violation; spawn logs it and
+    // returns an already-set Event.
+    //
+    // map() / each() run every submitted item, then rethrow the first exception a task threw, if
+    // any. Previously such a failure disappeared into the coroutine runner's catch-all and the
+    // caller got T() back with no error.
     template<typename T, typename S>
     std::vector<T> map(std::function<T(S)> func, const std::vector<S> &l, int chunk = INT16_MAX);
 
@@ -351,6 +386,7 @@ private:
         std::shared_ptr<std::exception_ptr> error;
     };
     SubmitResult submit(std::function<void()> func);
+    static const char *loopViolation();
     template<typename T, typename Func, typename... ARGS>
     T apply_dispatch(Func func, detail::NormalType, ARGS... args);
     template<typename T, typename Func, typename... ARGS>
@@ -372,6 +408,9 @@ ThreadPool &sharedThreadPool();
 template<typename T, typename S>
 std::vector<T> ThreadPool::map(std::function<T(S)> func, const std::vector<S> &l, int chunk)
 {
+    if (const char *why = loopViolation()) {
+        throw std::runtime_error(why);
+    }
     std::function<T(S)> f = [this, func](S s) -> T {
         std::function<T()> wrapped = [s, func]() -> T { return func(s); };
         return call(wrapped);
@@ -382,6 +421,9 @@ std::vector<T> ThreadPool::map(std::function<T(S)> func, const std::vector<S> &l
 template<typename S>
 void ThreadPool::each(std::function<void(S)> func, const std::vector<S> &l, int chunk)
 {
+    if (const char *why = loopViolation()) {
+        throw std::runtime_error(why);
+    }
     std::function<void(S)> f = [this, func](S s) {
         std::function<void()> wrapped = [s, func] { func(s); };
         call(wrapped);

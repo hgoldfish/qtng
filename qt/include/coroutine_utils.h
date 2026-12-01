@@ -1,6 +1,9 @@
 #ifndef QTNG_QT_COROUTINE_UTILS_H
 #define QTNG_QT_COROUTINE_UTILS_H
+#include <exception>
 #include <functional>
+#include <memory>
+#include <stdexcept>
 #include <QtCore/qobject.h>
 #include <QtCore/qvariant.h>
 #include <QtCore/qthread.h>
@@ -205,6 +208,9 @@ private:
     CoroutineThread &operator=(CoroutineThread &&) = delete;
 };
 
+// Blocking join helpers. When the current thread has no event loop they fall back to
+// callInThread(), and then throw std::runtime_error instead of returning false: submitting
+// without a loop would post the completion to a loop that is never driven.
 bool waitThread(QThread *thread);
 bool waitProcess(class QProcess *process);
 
@@ -282,22 +288,36 @@ public:
     {
         CoroutineGroup operations;
         QSharedPointer<QList<T>> result(new QList<T>());
+        QSharedPointer<std::exception_ptr> error(new std::exception_ptr());
         QSharedPointer<Semaphore> semaphore(new Semaphore(chunk));
         for (int i = 0; i < l.size(); ++i) {
             result->append(T());
             S s = l[i];
             semaphore->tryAcquire();   // ALWAYS return true
-            operations.spawn([func, s, result, i, semaphore]{
+            operations.spawn([func, s, result, error, i, semaphore]{
                 try {
                     (*result)[i] = func(s);
-                    semaphore->release();
-                } catch (...) {
+                } catch (const CoroutineException &) {
+                    // A killed child is not a failed task: hand the kill signal back to the runner,
+                    // which is the only place that knows how to stop a coroutine. Carrying it out
+                    // to the caller would make an unrelated coroutine look killed.
                     semaphore->release();
                     throw;
+                } catch (...) {
+                    if (!*error) {
+                        *error = std::current_exception();
+                    }
                 }
+                semaphore->release();
             });
         }
         operations.joinall();
+        // A coroutine runner swallows whatever escapes a coroutine, so a rethrow in here would
+        // vanish and leave the caller with T(). Carry the first failure out instead; the rest of
+        // the items still run.
+        if (*error) {
+            std::rethrow_exception(*error);
+        }
         return *result;
     }
 
@@ -305,21 +325,30 @@ public:
     static void each(std::function<void(S)> func, const QList<S> &l, int chunk = INT16_MAX)
     {
         CoroutineGroup operations;
+        QSharedPointer<std::exception_ptr> error(new std::exception_ptr());
         QSharedPointer<Semaphore> semaphore(new Semaphore(chunk));
         for (int i = 0; i < l.size(); ++i) {
             semaphore->tryAcquire();   // ALWAYS return true
             S s = l[i];
-            operations.spawn([func, s, semaphore] {
+            operations.spawn([func, s, error, semaphore] {
                 try {
                     func(s);
-                    semaphore->release();
-                } catch (...) {
+                } catch (const CoroutineException &) {
+                    // Same as map(): a killed child belongs to the runner, not to the caller.
                     semaphore->release();
                     throw;
+                } catch (...) {
+                    if (!*error) {
+                        *error = std::current_exception();
+                    }
                 }
+                semaphore->release();
             });
         }
         operations.joinall();
+        if (*error) {
+            std::rethrow_exception(*error);
+        }
     }
 
     template<typename T, typename S>
@@ -417,12 +446,21 @@ struct ApplyDispatchTag<void>
 };
 }  // namespace detail
 
+class ThreadPoolPrivate;
 class ThreadPool : public QObject
 {
 public:
     ThreadPool(int threads = 0);
     virtual ~ThreadPool() override;
 public:
+    // map / each / apply / call / spawn must be invoked from a thread that has an event loop,
+    // and never from the loop coroutine itself: completion is posted back to the submitting
+    // loop. call / map / each / apply throw std::runtime_error on violation; spawn logs it and
+    // returns an already-set Event.
+    //
+    // map() / each() run every submitted item, then rethrow the first exception a task threw, if
+    // any. Previously such a failure disappeared into the coroutine runner's catch-all and the
+    // caller got T() back with no error.
     template<typename T, typename S>
     QList<T> map(std::function<T(S)> func, const QList<S> &l, int chunk = INT16_MAX);
 
@@ -436,22 +474,37 @@ public:
     T call(std::function<T()> func);
 
     void call(std::function<void()> func);
+
+    // Dispatch asynchronously: returns an Event immediately, set once the task
+    // completes. Exceptions on the worker are logged, never rethrown; use call()
+    // when the caller needs to see them.
+    QSharedPointer<Event> spawn(const std::function<void()> &func);
 private:
+    struct SubmitResult
+    {
+        QSharedPointer<Event> done;
+        std::shared_ptr<std::exception_ptr> error;
+    };
+    SubmitResult submit(std::function<void()> func);
+    static const char *loopViolation();
     template<typename T, typename Func, typename... ARGS>
     T apply_dispatch(Func func, detail::NormalType, ARGS... args);
     template<typename T, typename Func, typename... ARGS>
     T apply_dispatch(Func func, detail::VoidType, ARGS... args);
 private:
-    QList<QSharedPointer<class ThreadPoolWorkThread>> threads;
-    QSharedPointer<Semaphore> semaphore;
     Q_DISABLE_COPY(ThreadPool)
     ThreadPool(ThreadPool &&) = delete;
     ThreadPool &operator=(ThreadPool &&) = delete;
+    Q_DECLARE_PRIVATE(ThreadPool)
+    ThreadPoolPrivate * const d_ptr;
 };
 
 template<typename T, typename S>
 QList<T> ThreadPool::map(std::function<T(S)> func, const QList<S> &l, int chunk/* = INT16_MAX*/)
 {
+    if (const char *why = loopViolation()) {
+        throw std::runtime_error(why);
+    }
     std::function<T(S)> f = [this, func] (S s) -> T {
         std::function<T()> wrapped = [s, func] () -> T { return func(s); };
         return call(wrapped);
@@ -462,6 +515,9 @@ QList<T> ThreadPool::map(std::function<T(S)> func, const QList<S> &l, int chunk/
 template<typename S>
 void ThreadPool::each(std::function<void(S)> func, const QList<S> &l, int chunk/* = INT16_MAX*/)
 {
+    if (const char *why = loopViolation()) {
+        throw std::runtime_error(why);
+    }
     std::function<void(S)> f = [this, func] (S s) {
         std::function<void()> wrapped = [s, func] { func(s); };
         call(wrapped);

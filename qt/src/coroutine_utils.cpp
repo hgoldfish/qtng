@@ -1,6 +1,9 @@
 #include <QtCore/qobject.h>
 #include <QtCore/qprocess.h>
 #include <QtCore/qthread.h>
+#include <atomic>
+#include <exception>
+#include <stdexcept>
 
 #include "bridge/core_access.h"
 #include "coroutine_utils.h"
@@ -336,77 +339,262 @@ void CoroutineGroup::deleteCoroutine(BaseCoroutine *coroutine)
     coroutines.remove(keep);
 }
 
+struct ThreadPoolWorkItem
+{
+    function<void()> makeResult;
+    function<void()> onRan;
+    function<void()> onDropped;
+    QSharedPointer<Event> done;
+    shared_ptr<exception_ptr> error;
+    QPointer<EventLoopCoroutine> eventloop;
+};
+
 class ThreadPoolWorkThread : public QThread
 {
 public:
-    void call(function<void()> func)
+    bool call(ThreadPoolWorkItem item)
     {
-        QMutexLocker locker(&mutex);
-        queue.push_back(std::move(func));
-        cond.wakeOne();
+        {
+            QMutexLocker locker(&mutex);
+            if (!exiting) {
+                queue.push_back(std::move(item));
+                cond.wakeOne();
+                return true;
+            }
+        }
+        abandon(item, "thread pool is shutting down");
+        return false;
     }
 
     void stop()
     {
-        requestInterruption();
+        QList<ThreadPoolWorkItem> dropped;
+        {
+            QMutexLocker locker(&mutex);
+            exiting = true;
+            dropped.swap(queue);
+        }
         cond.wakeAll();
         wait();
+        // Queued but never-started work is dropped instead of drained, so shutdown cannot be
+        // dragged out by long tasks.
+        for (ThreadPoolWorkItem &item : dropped) {
+            abandon(item, "thread pool is shutting down");
+        }
     }
 
 protected:
     void run() override
     {
-        while (!isInterruptionRequested()) {
-            function<void()> task;
+        while (true) {
+            ThreadPoolWorkItem item;
             {
                 QMutexLocker locker(&mutex);
-                while (queue.isEmpty() && !isInterruptionRequested()) {
+                while (queue.isEmpty() && !exiting) {
                     cond.wait(&mutex);
                 }
-                if (isInterruptionRequested()) {
+                if (queue.isEmpty()) {
                     return;
                 }
-                task = queue.takeFirst();
+                item = queue.takeFirst();
             }
-            if (task) {
-                task();
+            QPointer<EventLoopCoroutine> loop = item.eventloop;
+            if (loop.isNull()) {
+                // The submitting loop is gone: the task was never started, and neither the waiters
+                // nor the idle list can be touched through it. Report the drop and free the slot.
+                abandon(item, "the submitting event loop was destroyed before the task started");
+                return;
             }
+            try {
+                item.makeResult();
+            } catch (...) {
+                *item.error = current_exception();
+            }
+            QSharedPointer<Event> done = item.done;
+            function<void()> onRan = std::move(item.onRan);
+            loop->callLaterThreadSafe(0, new LambdaFunctor([done, onRan]() {
+                onRan();
+                done->set();
+            }));
         }
+    }
+
+private:
+    // Drop a task that never ran: record why and wake its waiter. Event::set() has to run on the
+    // submitting loop, otherwise the wakeup lands in another thread's lazily created, never
+    // driven loop. Only the semaphore slot is released here: the worker that rejected the task is
+    // on its way out, so putting it back on the idle list would hand a dead thread to the next
+    // submitter and strand its task.
+    static void abandon(ThreadPoolWorkItem &item, const char *reason)
+    {
+        *item.error = make_exception_ptr(std::runtime_error(reason));
+        QSharedPointer<Event> done = item.done;
+        QPointer<EventLoopCoroutine> loop = item.eventloop;
+        if (loop.isNull()) {
+            item.onDropped();
+            done->set();
+            return;
+        }
+        function<void()> onDropped = std::move(item.onDropped);
+        loop->callLaterThreadSafe(0, new LambdaFunctor([done, onDropped]() {
+            onDropped();
+            done->set();
+        }));
     }
 
     QMutex mutex;
     QWaitCondition cond;
-    QList<function<void()>> queue;
+    QList<ThreadPoolWorkItem> queue;
+    bool exiting = false;
+};
+
+class ThreadPoolPrivate
+{
+public:
+    QList<QSharedPointer<ThreadPoolWorkThread>> idle;
+    QList<QSharedPointer<ThreadPoolWorkThread>> workers;
+    QSharedPointer<Semaphore> semaphore;
+    shared_ptr<atomic<bool>> alive;
 };
 
 ThreadPool::ThreadPool(int threads)
-    : semaphore(new Semaphore(threads <= 0 ? static_cast<int>(QThread::idealThreadCount() * 2 + 1) : threads))
+    : d_ptr(new ThreadPoolPrivate())
 {
+    Q_D(ThreadPool);
+    d->semaphore = QSharedPointer<Semaphore>::create(
+            threads <= 0 ? static_cast<int>(QThread::idealThreadCount() * 2 + 1) : threads);
+    d->alive = make_shared<atomic<bool>>(true);
 }
 
 ThreadPool::~ThreadPool()
 {
-    for (const QSharedPointer<ThreadPoolWorkThread> &thread : threads) {
+    Q_D(ThreadPool);
+    d->alive->store(false);
+    for (const QSharedPointer<ThreadPoolWorkThread> &thread : d->workers) {
         thread->stop();
     }
+    delete d_ptr;
+}
+
+// Returns nullptr when the caller may use the pool, otherwise the reason to report.
+//
+// Checked up front, and not only inside submit(), because map() and each() run every task in a
+// spawned coroutine and the coroutine runner swallows whatever is thrown there (run_stub's
+// catch-all). A per-task rejection would leave the caller with default-constructed results and
+// no error at all.
+//
+// Both rejected cases used to end in a silent hang rather than a diagnosable failure. With no
+// loop on this thread, EventLoopCoroutine::get() lazily creates one that is never driven, so the
+// completion wakeup is posted to a loop that never runs it and the waiter never wakes. Waiting
+// from the loop coroutine itself leaves nobody to drive it.
+//
+// The core loop is probed with its non-creating accessor: the Qt-level currentLoop() is only
+// populated once getOrCreate() registered it, so testing that would reject valid submissions.
+// The old Q_ASSERT was compiled out in RelWithDebInfo (-DNDEBUG), and it called get() before
+// asserting -- creating the very loop it meant to guard against.
+//
+// Only "a loop exists and we are not it" is checked: d->idle / d->workers are mutated without a
+// lock, so the stricter rule -- every submit comes from the single loop that owns this pool --
+// remains a caller precondition, not something enforced here.
+const char *ThreadPool::loopViolation()
+{
+    const std::shared_ptr<QTNG_NAMESPACE::EventLoopCoroutine> coreLoop = QTNG_NAMESPACE::currentLoop()->get();
+    if (!coreLoop) {
+        return "ThreadPool must be called from a coroutine event loop";
+    }
+    if (coreLoop.get() == QTNG_NAMESPACE::BaseCoroutine::current()) {
+        return "ThreadPool must not be called from the event loop coroutine";
+    }
+    return nullptr;
+}
+
+ThreadPool::SubmitResult ThreadPool::submit(std::function<void()> func)
+{
+    Q_D(ThreadPool);
+    SubmitResult result;
+    result.done = QSharedPointer<Event>::create();
+    result.error = make_shared<exception_ptr>();
+
+    auto reject = [&result](const char *why) {
+        *result.error = make_exception_ptr(std::runtime_error(why));
+        result.done->set();
+        return result;
+    };
+
+    if (const char *why = loopViolation()) {
+        return reject(why);
+    }
+
+    if (!d->semaphore->tryAcquire(UINT_MAX)) {
+        return reject("thread pool semaphore is invalid");
+    }
+    if (!d->alive->load()) {
+        d->semaphore->release();
+        return reject("thread pool is shutting down");
+    }
+    QSharedPointer<ThreadPoolWorkThread> thread;
+    if (d->idle.isEmpty()) {
+        thread = QSharedPointer<ThreadPoolWorkThread>::create();
+        thread->start();
+        d->workers.push_back(thread);
+    } else {
+        thread = d->idle.takeFirst();
+    }
+
+    ThreadPoolWorkItem item;
+    item.makeResult = std::move(func);
+    item.done = result.done;
+    item.error = result.error;
+    item.eventloop = EventLoopCoroutine::get();
+
+    QSharedPointer<Semaphore> sem = d->semaphore;
+    shared_ptr<atomic<bool>> token = d->alive;
+    QList<QSharedPointer<ThreadPoolWorkThread>> *idle = &d->idle;
+    item.onDropped = [sem]() {
+        sem->release();
+    };
+    item.onRan = [idle, thread, token, sem]() {
+        sem->release();
+        if (token->load()) {
+            idle->push_back(thread);
+        }
+    };
+    thread->call(std::move(item));
+    return result;
 }
 
 void ThreadPool::call(std::function<void()> func)
 {
-    ScopedLock<Semaphore> lock(*semaphore);
-    if (!lock.isSuccess()) {
-        return;
+    SubmitResult result = submit(std::move(func));
+    result.done->tryWait();
+    if (*result.error) {
+        rethrow_exception(*result.error);
     }
-    QSharedPointer<ThreadPoolWorkThread> thread;
-    if (threads.isEmpty()) {
-        thread = QSharedPointer<ThreadPoolWorkThread>::create();
-        thread->start();
-        threads.append(thread);
-    } else {
-        thread = threads.takeFirst();
+}
+
+QSharedPointer<Event> ThreadPool::spawn(const std::function<void()> &func)
+{
+    SubmitResult result = submit([func] {
+        try {
+            func();
+        } catch (const exception &e) {
+            qWarning("thread pool task threw std::exception: %s", e.what());
+        } catch (...) {
+            qWarning("thread pool task threw an unknown exception");
+        }
+    });
+    // spawn() never throws to the caller, but a rejected submit must not vanish either: the task
+    // never ran, yet the caller is handed an already-set Event. Log the actual reason.
+    if (*result.error) {
+        try {
+            rethrow_exception(*result.error);
+        } catch (const exception &e) {
+            qWarning("thread pool rejected a task: %s", e.what());
+        } catch (...) {
+            qWarning("thread pool rejected a task");
+        }
     }
-    thread->call(std::move(func));
-    threads.append(thread);
+    return result.done;
 }
 
 }  // namespace QTNETWORKNG_NAMESPACE

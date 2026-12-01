@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <unordered_set>
 
@@ -437,7 +438,8 @@ public:
     {
     }
     function<void()> makeResult;
-    function<void()> onLoopFinished;
+    function<void()> onRan;
+    function<void()> onDropped;
     shared_ptr<Event> done;
     weak_ptr<EventLoopCoroutine> eventloop;
     shared_ptr<exception_ptr> error;
@@ -447,11 +449,12 @@ class ThreadPool::WorkThread : public NgThread
 {
 public:
     WorkThread() = default;
-    ThreadPool::SubmitResult enqueue(function<void()> func, function<void()> onLoopFinished);
+    ThreadPool::SubmitResult enqueue(function<void()> func, function<void()> onRan, function<void()> onDropped);
     void kill();
 
 private:
     void run() override;
+    static void abandon(ThreadPoolWorkItem &item, const char *reason);
 
     deque<ThreadPoolWorkItem> queue;
     mutex queueMutex;
@@ -459,11 +462,13 @@ private:
     atomic<bool> exiting{false};
 };
 
-ThreadPool::SubmitResult ThreadPool::WorkThread::enqueue(function<void()> func, function<void()> onLoopFinished)
+ThreadPool::SubmitResult ThreadPool::WorkThread::enqueue(function<void()> func, function<void()> onRan,
+                                                         function<void()> onDropped)
 {
     ThreadPoolWorkItem item;
     item.makeResult = std::move(func);
-    item.onLoopFinished = std::move(onLoopFinished);
+    item.onRan = std::move(onRan);
+    item.onDropped = std::move(onDropped);
     item.eventloop = currentLoop()->get();
     SubmitResult result;
     result.done = item.done;
@@ -476,21 +481,46 @@ ThreadPool::SubmitResult ThreadPool::WorkThread::enqueue(function<void()> func, 
             return result;
         }
     }
-    if (item.onLoopFinished) {
-        item.onLoopFinished();
-    }
-    result.done->set();
+    abandon(item, "thread pool is shutting down");
     return result;
 }
 
 void ThreadPool::WorkThread::kill()
 {
+    deque<ThreadPoolWorkItem> dropped;
     {
         lock_guard<mutex> lock(queueMutex);
         exiting.store(true);
+        dropped.swap(queue);
     }
     hasWork.notify_all();
     wait();
+    // Queued-but-not-started work is dropped on shutdown instead of being drained forever.
+    for (ThreadPoolWorkItem &item : dropped) {
+        abandon(item, "thread pool is shutting down");
+    }
+}
+
+// Report the dropped task as failed and wake its waiter. Event::set() must run on the
+// submitting loop; calling it from here would post the notification to this thread's
+// lazily created, never driven loop. Only the semaphore slot is released: the worker that
+// rejected the task is on its way out, so recycling it would hand a dead thread to the next
+// submitter and strand its task.
+void ThreadPool::WorkThread::abandon(ThreadPoolWorkItem &item, const char *reason)
+{
+    *item.error = make_exception_ptr(runtime_error(reason));
+    shared_ptr<EventLoopCoroutine> loop = item.eventloop.lock();
+    function<void()> onDropped = std::move(item.onDropped);
+    shared_ptr<Event> done = item.done;
+    if (!loop) {
+        onDropped();
+        done->set();
+        return;
+    }
+    loop->callLaterThreadSafe(0, new LambdaFunctor([onDropped, done]() {
+        onDropped();
+        done->set();
+    }));
 }
 
 void ThreadPool::WorkThread::run()
@@ -508,21 +538,22 @@ void ThreadPool::WorkThread::run()
         }
         shared_ptr<EventLoopCoroutine> loop = item.eventloop.lock();
         if (!loop) {
-            // Cannot signal Event or recycle: both need the submitting loop.
-            // Dropping onLoopFinished is safe because workers still owns *this.
+            // The submitting loop is gone: the task was never started, and neither the waiters
+            // nor the idle list can be touched through it. Report the drop and free the slot.
+            abandon(item, "the submitting event loop was destroyed before the task started");
             return;
         }
         try {
             item.makeResult();
         } catch (...) {
-            if (item.error) {
-                *item.error = current_exception();
-            }
+            *item.error = current_exception();
         }
-        if (item.onLoopFinished) {
-            loop->callLaterThreadSafe(0, new LambdaFunctor(std::move(item.onLoopFinished)));
-        }
-        loop->callLaterThreadSafe(0, new MarkDoneFunctor(item.done));
+        function<void()> onRan = std::move(item.onRan);
+        shared_ptr<Event> done = item.done;
+        loop->callLaterThreadSafe(0, new LambdaFunctor([onRan, done]() {
+            onRan();
+            done->set();
+        }));
     }
 }
 
@@ -548,22 +579,53 @@ ThreadPool::~ThreadPool()
     }
 }
 
+// Returns nullptr when the caller may use the pool, otherwise the reason to report.
+//
+// Checked up front, and not only inside submit(), because map() and each() run every task in a
+// spawned coroutine and the coroutine runner swallows whatever is thrown there (run_stub's
+// catch-all). A per-task rejection would leave the caller with default-constructed results and
+// no error at all.
+//
+// Both rejected cases used to end in a silent hang rather than a diagnosable failure. Without a
+// loop on this thread, EventLoopCoroutine::get() lazily creates one that is never driven, so the
+// completion wakeup is posted to a loop that never runs it and the waiter never wakes. Waiting
+// from the loop coroutine itself leaves nobody to drive the loop.
+//
+// Only "a loop exists and we are not it" is checked: idle / workers are mutated without a lock,
+// so the stricter rule -- every submit comes from the single loop that owns this pool -- remains
+// a caller precondition, not something enforced here.
+const char *ThreadPool::loopViolation()
+{
+    const shared_ptr<EventLoopCoroutine> coreLoop = currentLoop()->get();
+    if (!coreLoop) {
+        return "ThreadPool must be called from a coroutine event loop";
+    }
+    if (coreLoop.get() == BaseCoroutine::current()) {
+        return "ThreadPool must not be called from the event loop coroutine";
+    }
+    return nullptr;
+}
+
 ThreadPool::SubmitResult ThreadPool::submit(function<void()> func)
 {
-    auto alreadyDone = []() {
+    auto rejected = [](const char *why) {
         SubmitResult result;
         result.done = make_shared<Event>();
-        result.done->set();
         result.error = make_shared<exception_ptr>();
+        *result.error = make_exception_ptr(runtime_error(why));
+        result.done->set();
         return result;
     };
     shared_ptr<Semaphore> sem = semaphore;
+    if (const char *why = loopViolation()) {
+        return rejected(why);
+    }
     if (!sem->tryAcquire()) {
-        return alreadyDone();
+        return rejected("thread pool semaphore is invalid");
     }
     if (!alive->load()) {
         sem->release();
-        return alreadyDone();
+        return rejected("thread pool is shutting down");
     }
     shared_ptr<WorkThread> thread;
     if (idle.empty()) {
@@ -575,36 +637,51 @@ ThreadPool::SubmitResult ThreadPool::submit(function<void()> func)
         idle.erase(idle.begin());
     }
     shared_ptr<atomic<bool>> token = alive;
-    return thread->enqueue(std::move(func), [this, thread, token, sem]() {
+    function<void()> onRan = [this, thread, token, sem]() {
         sem->release();
         // ~ThreadPool kills every worker in `workers`; do not join from here.
         if (token->load()) {
             idle.push_back(thread);
         }
-    });
+    };
+    function<void()> onDropped = [sem]() {
+        sem->release();
+    };
+    return thread->enqueue(std::move(func), std::move(onRan), std::move(onDropped));
 }
 
 void ThreadPool::call(function<void()> func)
 {
     SubmitResult result = submit(std::move(func));
     result.done->tryWait();
-    if (result.error && *result.error) {
+    if (*result.error) {
         rethrow_exception(*result.error);
     }
 }
 
 shared_ptr<Event> ThreadPool::spawn(const function<void()> &func)
 {
-    return submit([func] {
-               try {
-                   func();
-               } catch (const exception &e) {
-                   ngWarning() << "thread pool task threw std::exception:" << e.what();
-               } catch (...) {
-                   ngWarning() << "thread pool task threw an unknown exception";
-               }
-           })
-            .done;
+    SubmitResult result = submit([func] {
+        try {
+            func();
+        } catch (const exception &e) {
+            ngWarning() << "thread pool task threw std::exception:" << e.what();
+        } catch (...) {
+            ngWarning() << "thread pool task threw an unknown exception";
+        }
+    });
+    // spawn() never throws to the caller, but a rejected submit must not vanish either: the task
+    // never ran, yet the caller is handed an already-set Event. Log the actual reason.
+    if (*result.error) {
+        try {
+            rethrow_exception(*result.error);
+        } catch (const exception &e) {
+            ngWarning() << "thread pool rejected a task:" << e.what();
+        } catch (...) {
+            ngWarning() << "thread pool rejected a task";
+        }
+    }
+    return result.done;
 }
 
 QTNG_NAMESPACE_END
