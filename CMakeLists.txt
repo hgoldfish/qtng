@@ -59,9 +59,10 @@ else()
 
     if(_qtng_libressl_ok)
         message(STATUS "Found bundled LibreSSL, building it")
-        # LibreSSL's own tests (explicit_bzero) fail under modern optimization and
-        # are unrelated to qtng. FORCE is required: LibreSSL defaults this option
-        # ON and any build directory configured earlier already caches it ON.
+        # LibreSSL is an external project; its own tests are the upstream's
+        # responsibility and have no place in a qtng ctest run. FORCE is needed
+        # because LibreSSL defaults this option ON and existing build trees
+        # already cache it ON.
         set(LIBRESSL_TESTS OFF CACHE BOOL "Build LibreSSL self-tests" FORCE)
         add_subdirectory("${_qtng_libressl_dir}")
         set(QTNG_SSL_INCLUDE "${_qtng_libressl_dir}/include")
