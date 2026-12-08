@@ -6,8 +6,10 @@
 
 // The Qt binding keeps its own copy of the core Ssl enums (qt/include/*.h) and converts
 // between the copies with static_cast, so a value that drifts on one side silently maps
-// to the wrong enumerator at runtime. SslConfiguration::error() reporting a revoked
-// certificate as expired is a security diagnosis that no test would notice.
+// to the wrong enumerator at runtime. A revoked certificate surfaced as
+// SslError::CertificateExpired instead of SslError::CertificateRevoked is a security
+// diagnosis no test would notice, and the user only sees the enum name through
+// SslSocket::sslErrors().
 //
 // This is one global invariant, not a property of the file that happens to cast, so it is
 // checked in its own translation unit and compiled unconditionally. Putting it in a header
@@ -26,6 +28,12 @@
 // What this file cannot check: the container types differ on purpose (Qt builds SslOptions
 // from Q_DECLARE_FLAGS, core aliases it to int). The enumerator values are asserted, the
 // wrapper types are not comparable with static_assert.
+//
+// Scope: Ssl enums only, matching the file name. The binding mirrors and casts many other
+// core enums with the same unguarded pattern -- Socket::SocketError, Socket::SocketOption,
+// Socket::BindFlag, HostAddress::NetworkLayerProtocol and others -- and none of them are
+// checked here. Widening the guard is a separate change (another translation unit, or a
+// rename of this one); do not read a passing build as "every mirrored enum agrees".
 
 #define QTNG_ASSERT_MIRRORED(enumScope, name)                                   \
     static_assert(static_cast<int>(QTNETWORKNG_NAMESPACE::enumScope::name)      \
