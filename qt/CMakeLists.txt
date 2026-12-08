@@ -142,6 +142,7 @@ set(QTNG_QT_PUBLIC_HEADERS
 
 set(QTNG_QT_SOURCES
     ${QTNG_QT_DIR}/src/bridge/coroutine_registry.cpp
+    ${QTNG_QT_DIR}/src/bridge/ssl_enum_mirror.cpp
     ${QTNG_QT_DIR}/src/bridge/stream_bridge.cpp
     ${QTNG_QT_DIR}/src/bridge/io_bridge.cpp
     ${QTNG_QT_DIR}/src/coroutine.cpp

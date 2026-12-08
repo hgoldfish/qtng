@@ -4,11 +4,14 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include <openssl/err.h>
+#include <openssl/objects.h>
 #include <openssl/ssl.h>
+#include <openssl/tls1.h>
 #include "qtng/locks.h"
 #include "qtng/ssl.h"
 #include "qtng/socket.h"
@@ -63,53 +66,64 @@ inline vector<string> splitDescription(const string &descriptionOneLine)
     return parts;
 }
 
+namespace {
+
+Ssl::SslProtocol protocolFromString(const string &name)
+{
+    if (name == "SSLv2") {
+        return Ssl::SslV2;
+    } else if (name == "SSLv3") {
+        return Ssl::SslV3;
+    } else if (name == "TLSv1") {
+        return Ssl::TlsV1_0;
+    } else if (name == "TLSv1.1") {
+        return Ssl::TlsV1_1;
+    } else if (name == "TLSv1.2") {
+        return Ssl::TlsV1_2;
+    } else if (name == "TLSv1.3") {
+        return Ssl::TlsV1_3;
+    }
+    return Ssl::UnknownProtocol;
+}
+
+}  // namespace
+
 SslCipher SslCipherPrivate::from_SSL_CIPHER(const SSL_CIPHER *cipher)
 {
     SslCipher ciph;
     if (!cipher) {
         return ciph;
     }
-
-    char buf[256];
-    char *description = SSL_CIPHER_description(cipher, buf, sizeof(buf));
-    if (!description) {
+    const char *name = SSL_CIPHER_get_name(cipher);
+    if (!name) {
         return ciph;
     }
-    string descriptionOneLine = description;
+    ciph.d->isNull = false;
+    ciph.d->name = name;
+    ciph.d->bits = SSL_CIPHER_get_bits(cipher, &ciph.d->supportedBits);
 
-    const vector<string> &descriptionList = splitDescription(descriptionOneLine);
-    if (descriptionList.size() > 5) {
-        // ### crude code.
-        ciph.d->isNull = false;
-        ciph.d->name = descriptionList[0];
-
-        const string &protoString = descriptionList[1];
-        ciph.d->protocolString = protoString;
-        if (protoString == "SSLv3") {
-            ciph.d->protocol = Ssl::SslV3;
-        } else if (protoString == "SSLv2") {
-            ciph.d->protocol = Ssl::SslV2;
-        } else if (protoString == "TLSv1") {
-            ciph.d->protocol = Ssl::TlsV1_0;
-        } else if (protoString == "TLSv1.1") {
-            ciph.d->protocol = Ssl::TlsV1_1;
-        } else if (protoString == "TLSv1.2") {
-            ciph.d->protocol = Ssl::TlsV1_2;
-        } else if (protoString == "TLSv1.3") {
-            ciph.d->protocol = Ssl::TlsV1_3;
-        } else {
-            ciph.d->protocol = Ssl::UnknownProtocol;
-        }
-        if (utils::startsWith(descriptionList[2], "Kx="))
-            ciph.d->keyExchangeMethod = descriptionList[2].substr(3);
-        if (utils::startsWith(descriptionList[3], "Au="))
-            ciph.d->authenticationMethod = descriptionList[3].substr(3);
-        if (utils::startsWith(descriptionList[4], "Enc="))
-            ciph.d->encryptionMethod = descriptionList[4].substr(4);
-        ciph.d->exportable = (descriptionList.size() > 6 && descriptionList[6] == "export");
-
-        ciph.d->bits = SSL_CIPHER_get_bits(cipher, &ciph.d->supportedBits);
+    // Description text is the only portable source of the real protocol version:
+    // LibreSSL's SSL_CIPHER_get_version() returns the constant "TLSv1/SSLv3" for
+    // every suite, TLS 1.3 ones included. Keep it as a fallback for backends whose
+    // description layout we do not recognize.
+    char buf[256];
+    const vector<string> description =
+            SSL_CIPHER_description(cipher, buf, sizeof(buf)) ? splitDescription(buf) : vector<string>();
+    if (description.size() > 5) {
+        ciph.d->protocolString = description[1];
+        if (utils::startsWith(description[2], "Kx="))
+            ciph.d->keyExchangeMethod = description[2].substr(3);
+        if (utils::startsWith(description[3], "Au="))
+            ciph.d->authenticationMethod = description[3].substr(3);
+        if (utils::startsWith(description[4], "Enc="))
+            ciph.d->encryptionMethod = description[4].substr(4);
+        ciph.d->exportable = (description.size() > 6 && description[6] == "export");
     }
+    if (ciph.d->protocolString.empty()) {
+        const char *version = SSL_CIPHER_get_version(cipher);
+        ciph.d->protocolString = version ? version : string();
+    }
+    ciph.d->protocol = protocolFromString(ciph.d->protocolString);
     return ciph;
 }
 
@@ -233,6 +247,9 @@ public:
     int peerVerifyDepth;
     bool onlySecureProtocol;
     bool supportCompression;
+    vector<string> groups;
+    Ssl::PostQuantumPolicy postQuantumPolicy;
+    Ssl::SslProtocol sslProtocol;
 };
 
 bool SslConfigurationPrivate::operator==(const SslConfigurationPrivate &other) const
@@ -241,7 +258,9 @@ bool SslConfigurationPrivate::operator==(const SslConfigurationPrivate &other) c
             && privateKey == other.privateKey && allowedNextProtocols == other.allowedNextProtocols
             && peerVerifyMode == other.peerVerifyMode && ciphers == other.ciphers
             && chooseTlsExtNameCallback == other.chooseTlsExtNameCallback && peerVerifyDepth == other.peerVerifyDepth
-            && onlySecureProtocol == other.onlySecureProtocol && supportCompression == other.supportCompression;
+            && onlySecureProtocol == other.onlySecureProtocol && supportCompression == other.supportCompression
+            && groups == other.groups && postQuantumPolicy == other.postQuantumPolicy
+            && sslProtocol == other.sslProtocol;
 }
 
 bool SslConfigurationPrivate::isNull() const
@@ -249,7 +268,8 @@ bool SslConfigurationPrivate::isNull() const
     return caCertificates.empty() && localCertificate.isNull() && !privateKey.isValid()
             && allowedNextProtocols.empty() && peerVerifyMode == Ssl::AutoVerifyPeer && ciphers.empty()
             && !chooseTlsExtNameCallback && peerVerifyDepth == 4 && onlySecureProtocol == true
-            && supportCompression == true;
+            && supportCompression == true && groups.empty()
+            && postQuantumPolicy == Ssl::PreferPostQuantum && sslProtocol == Ssl::UnknownProtocol;
 }
 
 SslConfigurationPrivate::SslConfigurationPrivate()
@@ -257,6 +277,8 @@ SslConfigurationPrivate::SslConfigurationPrivate()
     , peerVerifyDepth(4)
     , onlySecureProtocol(true)
     , supportCompression(true)
+    , postQuantumPolicy(Ssl::PreferPostQuantum)
+    , sslProtocol(Ssl::UnknownProtocol)
 {
     setSendTlsExtHostName(true);
 }
@@ -329,11 +351,178 @@ void freeAlpnPreferred(void *parent, void *ptr, CRYPTO_EX_DATA *, int, long, voi
     delete static_cast<string *>(ptr);
 }
 
+// Group names accepted here are whatever the linked backend understands, so ask the
+// backend instead of hard coding a list: it differs between LibreSSL and OpenSSL.
+bool probeGroupSupported(const string &group)
+{
+    static std::mutex mutex;
+    static map<string, bool> cache;
+    {
+        std::lock_guard<std::mutex> locker(mutex);
+        const map<string, bool>::const_iterator it = cache.find(group);
+        if (it != cache.end()) {
+            return it->second;
+        }
+    }
+    SSL_CTX *ctx = SSL_CTX_new(SSLv23_method());
+    if (!ctx) {
+        // A failed allocation says nothing about the group, so do not poison the cache
+        // with it: that would disable the group for the rest of the process.
+        return false;
+    }
+    const bool supported = SSL_CTX_set1_groups_list(ctx, group.c_str()) == 1;
+    SSL_CTX_free(ctx);
+    std::lock_guard<std::mutex> locker(mutex);
+    cache.insert({group, supported});
+    return supported;
+}
+
+vector<string> filterSupportedGroups(const vector<string> &groups)
+{
+    vector<string> supported;
+    supported.reserve(groups.size());
+    for (const string &group : groups) {
+        if (group.empty()) {
+            continue;
+        }
+        if (probeGroupSupported(group)) {
+            supported.push_back(group);
+        } else {
+            ngDebug() << "ssl group not supported by the crypto backend, skipped:" << group;
+        }
+    }
+    return supported;
+}
+
+string joinGroups(const vector<string> &groups)
+{
+    string list;
+    for (const string &group : groups) {
+        if (!list.empty()) {
+            list.push_back(':');
+        }
+        list += group;
+    }
+    return list;
+}
+
+const vector<string> &classicalGroups()
+{
+    static const vector<string> groups{"X25519", "P-256", "P-384", "P-521"};
+    return groups;
+}
+
+// Applies the configured key-exchange groups. Returns false only when an explicit
+// request cannot be honored; an implicit preference may degrade to the backend default
+// so that a default-configured connection never stops working.
+bool applyGroups(SSL_CTX *ctx, const SslConfiguration &config)
+{
+    const vector<string> &requested = config.groups();
+    vector<string> groups;
+    if (!requested.empty()) {
+        groups = filterSupportedGroups(requested);
+        if (groups.empty()) {
+            // Falling back to the backend default here would hand the caller a wider
+            // group set than they asked for, so refuse instead of silently degrading.
+            ngWarning() << "none of the configured ssl groups is supported by the crypto backend.";
+            return false;
+        }
+    } else {
+        switch (config.postQuantumPolicy()) {
+        case Ssl::RequirePostQuantum:
+            groups = filterSupportedGroups(vector<string>{"X25519MLKEM768"});
+            if (groups.empty()) {
+                ngWarning() << "post-quantum key exchange required but not supported by the crypto backend.";
+                return false;
+            }
+            break;
+        case Ssl::DisablePostQuantum:
+            groups = filterSupportedGroups(classicalGroups());
+            if (groups.empty()) {
+                ngWarning() << "no classical key exchange group is supported by the crypto backend.";
+                return false;
+            }
+            break;
+        case Ssl::PreferPostQuantum:
+        default:
+            if (!probeGroupSupported("X25519MLKEM768")) {
+                return true;
+            }
+            groups.push_back("X25519MLKEM768");
+            groups.insert(groups.end(), classicalGroups().begin(), classicalGroups().end());
+            groups = filterSupportedGroups(groups);
+            break;
+        }
+    }
+    const string list = joinGroups(groups);
+    if (SSL_CTX_set1_groups_list(ctx, list.c_str()) != 1) {
+        // PreferPostQuantum may degrade to the backend default; explicit groups and the
+        // stricter policies must not silently turn into "whatever the backend wants".
+        const bool mandatory = !requested.empty() || config.postQuantumPolicy() != Ssl::PreferPostQuantum;
+        ngWarning() << "can not set ssl groups:" << list;
+        return !mandatory;
+    }
+    return true;
+}
+
+// Returns false when the protocol cannot be honored at all.
+bool applySslProtocolVersion(SSL_CTX *ctx, Ssl::SslProtocol protocol)
+{
+    switch (protocol) {
+    case Ssl::UnknownProtocol:
+        // Backend default; the caller already applied the SSL_OP_NO_* flags for it.
+        return true;
+    case Ssl::SslV2:
+    case Ssl::SslV3:
+    case Ssl::TlsV1SslV3:
+        // Compiled out of every supported backend. Refusing beats negotiating something
+        // newer than the caller asked for.
+        ngWarning() << "ssl protocol is not supported by the crypto backend:" << protocol;
+        return false;
+    case Ssl::TlsV1_0:
+        SSL_CTX_set_min_proto_version(ctx, TLS1_VERSION);
+        SSL_CTX_set_max_proto_version(ctx, TLS1_VERSION);
+        return true;
+    case Ssl::TlsV1_1:
+        SSL_CTX_set_min_proto_version(ctx, TLS1_1_VERSION);
+        SSL_CTX_set_max_proto_version(ctx, TLS1_1_VERSION);
+        return true;
+    case Ssl::TlsV1_2:
+        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+        SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION);
+        return true;
+    case Ssl::TlsV1_3:
+        SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+        SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
+        return true;
+    case Ssl::TlsV1_0OrLater:
+        SSL_CTX_set_min_proto_version(ctx, TLS1_VERSION);
+        return true;
+    case Ssl::TlsV1_1OrLater:
+        SSL_CTX_set_min_proto_version(ctx, TLS1_1_VERSION);
+        return true;
+    case Ssl::TlsV1_2OrLater:
+        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+        return true;
+    case Ssl::AnyProtocol:
+        SSL_CTX_set_min_proto_version(ctx, 0);
+        SSL_CTX_set_max_proto_version(ctx, 0);
+        return true;
+    case Ssl::SecureProtocols:
+        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+        return true;
+    }
+    // Out-of-range value smuggled in through a cast: refuse rather than pick a default.
+    ngWarning() << "unknown ssl protocol value:" << static_cast<int>(protocol);
+    return false;
+}
+
 }  // namespace
 
 shared_ptr<SSL_CTX> SslConfigurationPrivate::makeContext(const SslConfiguration &config, bool asServer)
 {
     shared_ptr<SSL_CTX> ctx;
+    const Ssl::SslProtocol protocol = config.sslProtocol();
     const SSL_METHOD *method = nullptr;
     if (asServer) {
         method = SSLv23_server_method();
@@ -348,14 +537,22 @@ shared_ptr<SSL_CTX> SslConfigurationPrivate::makeContext(const SslConfiguration 
         return ctx;
     }
     SSL_CTX_set_verify_depth(ctx.get(), config.peerVerifyDepth());
-    long flags = SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1;
-    if (config.onlySecureProtocol()) {
-        flags |= SSL_OP_NO_TLSv1_1;
+    long flags = SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3;
+    if (protocol == Ssl::UnknownProtocol) {
+        // Keep the historical default: TLS 1.0 is off, and so is TLS 1.1 in secure mode.
+        flags |= SSL_OP_NO_TLSv1;
+        if (config.onlySecureProtocol()) {
+            flags |= SSL_OP_NO_TLSv1_1;
+        }
     }
     if (!config.supportCompression()) {
         flags |= SSL_OP_NO_COMPRESSION;
     }
     SSL_CTX_set_options(ctx.get(), flags);
+    if (!applySslProtocolVersion(ctx.get(), protocol) || !applyGroups(ctx.get(), config)) {
+        ctx.reset();
+        return ctx;
+    }
     const PrivateKey &privateKey = config.privateKey();
     if (privateKey.isValid()) {
         int r = SSL_CTX_use_PrivateKey(ctx.get(), static_cast<EVP_PKEY *>(privateKey.handle()));
@@ -473,6 +670,21 @@ PrivateKey SslConfiguration::privateKey() const
     return d->privateKey;
 }
 
+vector<string> SslConfiguration::groups() const
+{
+    return d->groups;
+}
+
+Ssl::PostQuantumPolicy SslConfiguration::postQuantumPolicy() const
+{
+    return d->postQuantumPolicy;
+}
+
+Ssl::SslProtocol SslConfiguration::sslProtocol() const
+{
+    return d->sslProtocol;
+}
+
 bool SslConfiguration::onlySecureProtocol() const
 {
     return d->onlySecureProtocol;
@@ -557,6 +769,21 @@ bool SslConfiguration::setPrivateKey(const string &fileName, Ssl::EncodingFormat
     return true;
 }
 
+void SslConfiguration::setSslProtocol(Ssl::SslProtocol protocol)
+{
+    d->sslProtocol = protocol;
+}
+
+void SslConfiguration::setGroups(const vector<string> &groups)
+{
+    d->groups = groups;
+}
+
+void SslConfiguration::setPostQuantumPolicy(Ssl::PostQuantumPolicy policy)
+{
+    d->postQuantumPolicy = policy;
+}
+
 void SslConfiguration::setOnlySecureProtocol(bool onlySecureProtocol)
 {
     d->onlySecureProtocol = onlySecureProtocol;
@@ -579,7 +806,35 @@ void SslConfiguration::setTlsExtHostNameCallback(shared_ptr<ChooseTlsExtNameCall
 
 vector<SslCipher> SslConfiguration::supportedCiphers()
 {
-    return vector<SslCipher>();
+    vector<SslCipher> ciphers;
+    SSL_CTX *ctx = SSL_CTX_new(SSLv23_method());
+    if (!ctx) {
+        return ciphers;
+    }
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) {
+        SSL_CTX_free(ctx);
+        return ciphers;
+    }
+    STACK_OF(SSL_CIPHER) *supported = SSL_get1_supported_ciphers(ssl);
+    if (supported) {
+        const int count = sk_SSL_CIPHER_num(supported);
+        ciphers.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            const SSL_CIPHER *cipher = sk_SSL_CIPHER_value(supported, i);
+            if (!cipher) {
+                continue;
+            }
+            const SslCipher item = SslCipherPrivate::from_SSL_CIPHER(cipher);
+            if (!item.isNull()) {
+                ciphers.push_back(item);
+            }
+        }
+        sk_SSL_CIPHER_free(supported);
+    }
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    return ciphers;
 }
 
 SslConfiguration SslConfiguration::testPurpose(const string &commonName, const string &countryCode,
@@ -840,6 +1095,8 @@ public:
     SslCipher cipher() const;
     SslSocket::SslMode mode() const;
     Ssl::SslProtocol sslProtocol() const;
+    string negotiatedGroup() const;
+    bool isPostQuantum() const;
 
     shared_ptr<SocketType> rawSocket;
     SslConfiguration config;
@@ -927,6 +1184,8 @@ bool SslConnection<SocketType>::handshake(bool asServer, const string &hostName)
                     nextProtocol.clear();
                     nextProtocolStatus = SslSocket::NextProtocolNegotiationNone;
                 }
+                ngDebug() << "tls handshake done. version:" << SSL_get_version(ssl.get())
+                          << "cipher:" << SSL_get_cipher_name(ssl.get()) << "group:" << negotiatedGroup();
                 return true;
             }
             ssl.reset();
@@ -1365,18 +1624,48 @@ Ssl::SslProtocol SslConnection<SocketType>::sslProtocol() const
         return Ssl::UnknownProtocol;
     int ver = SSL_version(ssl.get());
     switch (ver) {
-    case 0x2:
+    case SSL2_VERSION:
         return Ssl::SslV2;
-    case 0x300:
+    case SSL3_VERSION:
         return Ssl::SslV3;
-    case 0x301:
+    case TLS1_VERSION:
         return Ssl::TlsV1_0;
-    case 0x302:
+    case TLS1_1_VERSION:
         return Ssl::TlsV1_1;
-    case 0x303:
+    case TLS1_2_VERSION:
         return Ssl::TlsV1_2;
+    case TLS1_3_VERSION:
+        return Ssl::TlsV1_3;
     }
     return Ssl::UnknownProtocol;
+}
+
+template<typename SocketType>
+string SslConnection<SocketType>::negotiatedGroup() const
+{
+    if (!ssl) {
+        return string();
+    }
+#ifdef QTNG_HAVE_SSL_GET_NEGOTIATED_GROUP
+    const int nid = SSL_get_negotiated_group(ssl.get());
+    if (nid != NID_undef) {
+        const char *name = OBJ_nid2sn(nid);
+        if (name) {
+            return name;
+        }
+    }
+#endif
+    // LibreSSL has no public accessor for the group selected in TLS 1.3, and
+    // SSL_get_shared_group() reports the offered list rather than the choice,
+    // so report nothing instead of guessing.
+    return string();
+}
+
+template<typename SocketType>
+bool SslConnection<SocketType>::isPostQuantum() const
+{
+    const string group = negotiatedGroup();
+    return group.find("MLKEM") != string::npos || group.find("ML-KEM") != string::npos;
 }
 
 class SslSocketPrivate : public SslConnection<SocketLike>
@@ -1496,6 +1785,18 @@ Ssl::SslProtocol SslSocket::sslProtocol() const
 {
     NG_D(const SslSocket);
     return d->sslProtocol();
+}
+
+string SslSocket::negotiatedGroup() const
+{
+    NG_D(const SslSocket);
+    return d->negotiatedGroup();
+}
+
+bool SslSocket::isPostQuantum() const
+{
+    NG_D(const SslSocket);
+    return d->isPostQuantum();
 }
 
 SslCipher SslSocket::cipher() const

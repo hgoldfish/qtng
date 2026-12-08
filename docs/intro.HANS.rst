@@ -411,3 +411,15 @@ qtng使用LibreSSL或OpenSSL提供加密功能。
     Certificate cert = sslSocket.peerCertificate();
     ngDebug() << cert.subjectInfo(Certificate::CommonName);
     Certificate clonedCert = Certificate::load(cert.save());
+
+TLS 与后量子密钥交换
+^^^^^^^^^^^^^^^^^^^^
+
+使用内置 LibreSSL（或启用了 ML-KEM 的 OpenSSL 3.5+）时，qtng 支持 TLS 1.3 的混合组
+``X25519MLKEM768``，并默认优先提供：对端支持即立刻获得后量子保护，不支持则自动回退到
+经典组。证书与签名仍为 RSA 或 ECDSA，因此这防的是"先存后解"，并不是整条连接都后量子化。
+
+策略可按 ``SslConfiguration`` 调整：``setPostQuantumPolicy()`` 在优先 / 强制 / 禁用之间选择，
+``setGroups()`` 可显式覆盖组列表，``SslSocket::negotiatedGroup()``（仅 OpenSSL 3.0+ 后端）
+报告实际选中的组。``RequirePostQuantum`` 刻意严格：对端不支持后量子组时握手直接失败，
+只有在确认所有对端都支持时才应启用。

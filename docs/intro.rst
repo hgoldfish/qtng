@@ -414,3 +414,18 @@ qtng can manipulate Certificate from ssl socket, or new-generated certificates.
     ngDebug() << cert.subjectInfo(Certificate::CommonName);
     Certificate clonedCert = Certificate::load(cert.save());
     
+
+TLS and post-quantum key exchange
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+With the bundled LibreSSL (or OpenSSL 3.5+ with ML-KEM enabled), qtng offers the hybrid
+``X25519MLKEM768`` group for TLS 1.3 key exchange and prefers it by default: peers that
+support it get post-quantum protection immediately, and peers that do not fall back to
+classical groups. Certificates and signatures are still RSA or ECDSA, so this guards
+against "store now, decrypt later" rather than making the whole connection post-quantum.
+
+The policy is adjustable per ``SslConfiguration``: ``setPostQuantumPolicy()`` chooses
+between prefer / require / disable, ``setGroups()`` overrides the group list explicitly,
+and ``SslSocket::negotiatedGroup()`` (OpenSSL 3.0+ backend only) reports what was actually
+selected. ``RequirePostQuantum`` is strict on purpose: it fails the handshake when the
+peer cannot do a PQ group, so enable it only when every peer is known to support one.

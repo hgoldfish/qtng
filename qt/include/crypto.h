@@ -18,7 +18,6 @@ enum SslProtocol {
     SslV2 = 1,
     TlsV1_0 = 2,
     TlsV1_0OrLater,
-    TlsV1 = TlsV1_0,
     TlsV1_1,
     TlsV1_1OrLater,
     TlsV1_2,
@@ -27,6 +26,8 @@ enum SslProtocol {
     AnyProtocol,
     TlsV1SslV3,
     SecureProtocols,
+    // Deprecated alias, kept last so it does not shift the implicit values above.
+    TlsV1 = TlsV1_0,
 };
 
 enum SslOption {
@@ -46,6 +47,12 @@ enum PeerVerifyMode {
     QueryPeer = 1,
     VerifyPeer = 2,
     AutoVerifyPeer = 3,
+};
+
+enum PostQuantumPolicy {
+    PreferPostQuantum = 0,
+    RequirePostQuantum,
+    DisablePostQuantum,
 };
 }  // namespace Ssl
 

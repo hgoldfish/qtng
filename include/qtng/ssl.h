@@ -70,8 +70,11 @@ public:
     std::vector<std::string> allowedNextProtocols() const;
     std::vector<Certificate> caCertificates() const;
     std::vector<SslCipher> ciphers() const;
+    std::vector<std::string> groups() const;
     bool isNull() const;
     Certificate localCertificate() const;
+    Ssl::PostQuantumPolicy postQuantumPolicy() const;
+    Ssl::SslProtocol sslProtocol() const;
     Ssl::PeerVerifyMode peerVerifyMode() const;
     int peerVerifyDepth() const;
     PrivateKey privateKey() const;
@@ -90,6 +93,8 @@ public:
     bool setPrivateKey(const std::string &fileName, Ssl::EncodingFormat format = Ssl::Pem,
                        const std::string &passPhrase = std::string());
     void setSslProtocol(Ssl::SslProtocol protocol);
+    void setGroups(const std::vector<std::string> &groups);
+    void setPostQuantumPolicy(Ssl::PostQuantumPolicy policy);
     void setAllowedNextProtocols(const std::vector<std::string> &protocols);
     void setOnlySecureProtocol(bool onlySecureProtocol);
     void setSupportCompression(bool supportCompression);
@@ -211,6 +216,8 @@ public:
     PrivateKey privateKey() const;
     SslCipher cipher() const;
     Ssl::SslProtocol sslProtocol() const;
+    std::string negotiatedGroup() const;
+    bool isPostQuantum() const;
     SslConfiguration sslConfiguration() const;
     std::vector<SslError> sslErrors() const;
     void setSslConfiguration(const SslConfiguration &configuration);

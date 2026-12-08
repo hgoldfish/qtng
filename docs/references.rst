@@ -1486,7 +1486,21 @@ In addition, there are many function provided for obtain information from SslSoc
 
 .. method:: Ssl::SslProtocol sslProtocol() const
 
-    Return the ssl protocol used by this connection.
+    Return the ssl protocol used by this connection. TLS 1.3 connections are reported
+    as ``Ssl::TlsV1_3``.
+
+.. method:: std::string negotiatedGroup() const
+
+    Return the key-exchange group selected by the handshake, when the linked backend
+    exposes it (OpenSSL 3.0+). The bundled LibreSSL has no public accessor for the group
+    chosen in TLS 1.3, so this function returns an empty string there instead of
+    guessing. It is also empty before the handshake completes.
+
+.. method:: bool isPostQuantum() const
+
+    Return true when ``negotiatedGroup()`` names a post-quantum or hybrid group (for
+    example ``X25519MLKEM768``). Returns false when the group is unknown, so treat it as
+    "not proven post-quantum" rather than "proven classical".
 
 .. method:: SslConfiguration sslConfiguration() const
 
@@ -3548,6 +3562,86 @@ Encryption cipher suite used in SSL/TLS connections. Contains detailed informati
 .. method:: bool operator==(const SslCipher &other)
 
     Determines cipher equality via name and protocol comparison, not all attributes.
+
+5.5.2 SslConfiguration
+++++++++++++++++++++++
+
+``SslConfiguration`` holds the TLS context settings. Besides certificates, verification
+mode, and ALPN, it exposes the protocol version, the key-exchange group list, and the
+post-quantum policy so applications can inspect and change what gets negotiated.
+
+.. method:: static std::vector<SslCipher> supportedCiphers()
+
+    Return every cipher suite the linked backend offers. Built from a throwaway context,
+    so the result does not depend on any live connection.
+
+.. method:: Ssl::SslProtocol sslProtocol() const
+.. method:: void setSslProtocol(Ssl::SslProtocol protocol)
+
+    Read or set the protocol version policy. The default ``Ssl::UnknownProtocol`` keeps
+    the historical behavior (backend defaults with TLS 1.0, and in secure mode TLS 1.1,
+    disabled). Explicit values are translated to ``SSL_CTX_set_min_proto_version()`` and
+    ``SSL_CTX_set_max_proto_version()``:
+
+    +----------------------------+-------------------------------------------------------------+
+    | Value                      | Effect                                                      |
+    +============================+=============================================================+
+    | ``UnknownProtocol``        | Backend default; no min/max override.                       |
+    +----------------------------+-------------------------------------------------------------+
+    | ``TlsV1_0`` .. ``TlsV1_3`` | Exact version: min = max = that version.                    |
+    +----------------------------+-------------------------------------------------------------+
+    | ``TlsV1_0OrLater`` etc.    | Minimum version only; the backend picks the upper bound.    |
+    +----------------------------+-------------------------------------------------------------+
+    | ``AnyProtocol``            | Clear both min/max bounds; SSLv2/SSLv3 stay disabled.       |
+    +----------------------------+-------------------------------------------------------------+
+    | ``SecureProtocols``        | Minimum TLS 1.2.                                            |
+    +----------------------------+-------------------------------------------------------------+
+    | ``SslV2`` / ``SslV3`` /    | Rejected: these versions are compiled out of every supported|
+    | ``TlsV1SslV3``             | backend, so the context is not created and the handshake    |
+    |                            | fails instead of silently upgrading.                        |
+    +----------------------------+-------------------------------------------------------------+
+
+    .. note::
+
+        ``Ssl::TlsV1_1`` used to share its numeric value with ``TlsV1_0OrLater`` because a
+        deprecated alias sat in the middle of the enum and shifted the implicit values.
+        The alias now sits last, so ``TlsV1_1`` and everything after it moved up by one:
+        recompile anything that stored the old integer values.
+
+.. method:: std::vector<std::string> groups() const
+.. method:: void setGroups(const std::vector<std::string> &groups)
+
+    Read or set the key-exchange group preference, using the backend's group names
+    (for example ``X25519MLKEM768``, ``X25519``, ``P-256``). Names the backend does not
+    recognize are dropped with a debug log; a partially valid list therefore still works.
+    A list where nothing survives is treated as a configuration error and the context is
+    not created, because silently widening it to the backend default would allow groups
+    the caller meant to exclude.
+    When this list is non-empty it takes precedence over ``postQuantumPolicy()``.
+
+.. method:: Ssl::PostQuantumPolicy postQuantumPolicy() const
+.. method:: void setPostQuantumPolicy(Ssl::PostQuantumPolicy policy)
+
+    Convenience policy for the common case, applied only when ``groups()`` is empty:
+
+    +---------------------------+-------------------------------------------------------------+
+    | Policy                    | Behavior                                                    |
+    +===========================+=============================================================+
+    | ``PreferPostQuantum``     | Default. If the backend knows ``X25519MLKEM768``, offer it  |
+    |                           | first with classical groups as fallback; otherwise leave    |
+    |                           | the backend default untouched.                              |
+    +---------------------------+-------------------------------------------------------------+
+    | ``RequirePostQuantum``    | Offer only ``X25519MLKEM768``. If the backend does not      |
+    |                           | support it, or the peer has no PQ group, the handshake      |
+    |                           | fails instead of falling back.                              |
+    +---------------------------+-------------------------------------------------------------+
+    | ``DisablePostQuantum``    | Offer only classical groups (``X25519``, ``P-256``, ...).   |
+    +---------------------------+-------------------------------------------------------------+
+
+    The default is ``PreferPostQuantum``: it protects against store-now-decrypt-later
+    when the peer supports a hybrid group, and degrades to classical key exchange
+    otherwise. Note that certificates and signatures are still classical; only the key
+    exchange is post-quantum.
 
 5.6 Noise Protocol
 ^^^^^^^^^^^^^^^^^^

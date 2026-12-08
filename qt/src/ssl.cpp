@@ -211,6 +211,40 @@ QList<SslCipher> SslConfiguration::ciphers() const
     return result;
 }
 
+QList<QByteArray> SslConfiguration::groups() const
+{
+    QList<QByteArray> result;
+    for (const string &g : d->config().groups()) {
+        result.append(toQByteArray(g));
+    }
+    return result;
+}
+
+void SslConfiguration::setGroups(const QList<QByteArray> &groups)
+{
+    vector<string> core;
+    core.reserve(static_cast<size_t>(groups.size()));
+    for (const QByteArray &g : groups) {
+        core.push_back(toStdString(g));
+    }
+    d->config().setGroups(core);
+}
+
+Ssl::PostQuantumPolicy SslConfiguration::postQuantumPolicy() const
+{
+    return static_cast<Ssl::PostQuantumPolicy>(d->config().postQuantumPolicy());
+}
+
+void SslConfiguration::setPostQuantumPolicy(Ssl::PostQuantumPolicy policy)
+{
+    d->config().setPostQuantumPolicy(static_cast<QTNG_NAMESPACE::Ssl::PostQuantumPolicy>(policy));
+}
+
+Ssl::SslProtocol SslConfiguration::sslProtocol() const
+{
+    return static_cast<Ssl::SslProtocol>(d->config().sslProtocol());
+}
+
 bool SslConfiguration::isNull() const
 {
     return d->config().isNull();
@@ -294,6 +328,11 @@ void SslConfiguration::setPeerVerifyDepth(int depth)
 void SslConfiguration::setPeerVerifyMode(Ssl::PeerVerifyMode mode)
 {
     d->config().setPeerVerifyMode(static_cast<QTNG_NAMESPACE::Ssl::PeerVerifyMode>(mode));
+}
+
+void SslConfiguration::setSslProtocol(Ssl::SslProtocol protocol)
+{
+    d->config().setSslProtocol(static_cast<QTNG_NAMESPACE::Ssl::SslProtocol>(protocol));
 }
 
 void SslConfiguration::setPrivateKey(const PrivateKey &key)
@@ -560,6 +599,18 @@ Ssl::SslProtocol SslSocket::sslProtocol() const
 {
     Q_D(const SslSocket);
     return static_cast<Ssl::SslProtocol>(d->core->sslProtocol());
+}
+
+QString SslSocket::negotiatedGroup() const
+{
+    Q_D(const SslSocket);
+    return toQString(d->core->negotiatedGroup());
+}
+
+bool SslSocket::isPostQuantum() const
+{
+    Q_D(const SslSocket);
+    return d->core->isPostQuantum();
 }
 
 SslConfiguration SslSocket::sslConfiguration() const

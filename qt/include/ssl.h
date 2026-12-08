@@ -61,8 +61,11 @@ public:
     QList<QByteArray> allowedNextProtocols() const;
     QList<Certificate> caCertificates() const;
     QList<SslCipher> ciphers() const;
+    QList<QByteArray> groups() const;
     bool isNull() const;
     Certificate localCertificate() const;
+    Ssl::PostQuantumPolicy postQuantumPolicy() const;
+    Ssl::SslProtocol sslProtocol() const;
     Ssl::PeerVerifyMode peerVerifyMode() const;
     int peerVerifyDepth() const;
     PrivateKey privateKey() const;
@@ -81,6 +84,8 @@ public:
     bool setPrivateKey(const QString &fileName, Ssl::EncodingFormat format = Ssl::Pem,
                        const QByteArray &passPhrase = QByteArray());
     void setSslProtocol(Ssl::SslProtocol protocol);
+    void setGroups(const QList<QByteArray> &groups);
+    void setPostQuantumPolicy(Ssl::PostQuantumPolicy policy);
     void setAllowedNextProtocols(const QList<QByteArray> &protocols);
     void setOnlySecureProtocol(bool onlySecureProtocol);
     void setSupportCompression(bool supportCompression);
@@ -203,6 +208,8 @@ public:
     PrivateKey privateKey() const;
     SslCipher cipher() const;
     Ssl::SslProtocol sslProtocol() const;
+    QString negotiatedGroup() const;
+    bool isPostQuantum() const;
     SslConfiguration sslConfiguration() const;
     QList<SslError> sslErrors() const;
     void setSslConfiguration(const SslConfiguration &configuration);
