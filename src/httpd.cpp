@@ -7,6 +7,9 @@
 #ifdef QTNG_HAVE_ZLIB
 #include "qtng/gzip.h"
 #endif
+#ifdef QTNG_HAVE_ZSTD
+#include "qtng/zstd.h"
+#endif
 
 #include "qtng/httpd.h"
 #include "qtng/http.h"
@@ -408,22 +411,32 @@ shared_ptr<FileLike> BaseHttpRequestHandler::bodyAsFile(bool processEncoding)
     if (processEncoding) {
         const string &contentEncodingHeader = header("Content-Encoding");
         const string &transferEncodingHeader = header("Transfer-Encoding");
+        bool decoded = false;
 #ifdef QTNG_HAVE_ZLIB
         if (utils::toLower(contentEncodingHeader) == string("gzip")
             || utils::toLower(contentEncodingHeader) == string("deflate")) {
             removeHeader("Content-Encoding");
             bodyFile = make_shared<GzipFile>(bodyFile, GzipFile::Decompress);
+            decoded = true;
         } else if (utils::toLower(transferEncodingHeader) == string("gzip")
                    || utils::toLower(transferEncodingHeader) == string("deflate")) {
             removeHeader("Transfer-Encoding");
             bodyFile = make_shared<GzipFile>(bodyFile, GzipFile::Decompress);
+            decoded = true;
         } else if (utils::toLower(transferEncodingHeader) == string("qt")) {
             ngWarning() << "unsupported qt transfer encoding.";
             closeConnection = Yes;
             return shared_ptr<FileLike>();
-        } else
+        }
 #endif
-                if (!contentEncodingHeader.empty() || !transferEncodingHeader.empty()) {
+#ifdef QTNG_HAVE_ZSTD
+        if (!decoded && utils::toLower(contentEncodingHeader) == string("zstd")) {
+            removeHeader("Content-Encoding");
+            bodyFile = make_shared<ZstdFile>(bodyFile, ZstdFile::Decompress);
+            decoded = true;
+        }
+#endif
+        if (!decoded && (!contentEncodingHeader.empty() || !transferEncodingHeader.empty())) {
             ngWarning() << "unsupported content encoding." << contentEncodingHeader << transferEncodingHeader;
             closeConnection = Yes;
         }

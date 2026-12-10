@@ -37,6 +37,9 @@
 #ifdef QTNG_HAVE_ZLIB
 #  include "gzip.h"
 #endif
+#ifdef QTNG_HAVE_ZSTD
+#  include "zstd.h"
+#endif
 
 #include "data_channel.h"
 #include "multi_stream.h"

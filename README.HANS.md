@@ -38,6 +38,7 @@ Qt 应用可选用 [`qt/`](qt/) 兼容层，以旧版 [qtnetworkng](https://gith
 * `WebSocketConnection` 实现 WebSocket 客户端/服务端。
 * `MqttClient` 实现 MQTT 3.1.1 客户端（QoS 0/1/2、Will、TLS），见 `qtng/mqtt.h`。
 * `MsgPackStream` 为 MessagePack 实现。
+* `ZstdFile` 在配置阶段找到 libzstd 时提供流式 Zstandard 压缩/解压（并支持 HTTP `Content-Encoding: zstd` 解码）。
 * `BencodeStream` / `Bencode` 编解码 BitTorrent bencode（种子、tracker、DHT）。
 * `DhtNode` 实现 BitTorrent DHT（BEP-5），存储可插拔（`MemoryDhtStore` / `LmdbDhtStore`）。
 * `TorrentSession` 实现 BitTorrent 核心下载栈（peer wire、HTTP/UDP tracker、DHT + µTP/TCP），见 ``qtng/bt.h``。
@@ -123,6 +124,7 @@ qtng 以 LGPL 3.0 许可证发布。
 
 * **C++11** 编译器即可构建库本身（GCC、Clang、MSVC）；仅编译内置单元测试时需要 C++17，测试默认关闭（`-DQTNG_BUILD_TESTS=ON` 启用）
 * **zlib**（系统库，用于 gzip）
+* **zstd**（系统库，可选）：CMake 找到时启用 `ZstdFile` 与 `qtng/zstd.h`，并支持 HTTP `Content-Encoding: zstd` 解码；找不到时不编译 zstd 模块，其它功能不受影响。
 * **OpenSSL 1.1.1+ 或 LibreSSL**（TLS/加密，可选）：
   * 初始化 `3rdparty/libressl/` 子模块可内嵌编译（`git submodule update --init 3rdparty/libressl`），或
   * 安装系统 OpenSSL 开发包（如 Debian/Ubuntu 的 `libssl-dev`）
@@ -143,7 +145,7 @@ qtng 以 LGPL 3.0 许可证发布。
 
 已在 Linux、Android、macOS、Windows、OpenBSD 上测试。
 
-gzip 压缩需要 zlib。
+gzip 压缩需要 zlib。配置阶段找到 libzstd 时，还会提供 Zstandard 压缩以及 HTTP `Content-Encoding: zstd` 解码。
 
 在 arm、arm64、x86、amd64 上使用 boost::context 风格汇编；其他架构回退到 ucontext 或 Windows fiber。
 

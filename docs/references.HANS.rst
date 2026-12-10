@@ -3651,7 +3651,34 @@ OpenSSL 和 LibreSSL 会在首次使用时自行初始化，并在整个进程�
 
     注意：复制长度由复制开始前的 ``size()`` 快照决定。若压缩期间输入仍在增长（例如正在写入的日志文件），新增数据会被静默忽略；调用期间应保持输入稳定。
 
-7.1.4 PosixPath
+7.1.4 ZstdFile
+++++++++++++++
+
+把 ``FileLike`` 后端包装成透明 zstd 压缩/解压流的适配器。只在 CMake 找到 libzstd 时才编译；找不到时 ``<qtng.h>`` 不会包含 ``qtng/zstd.h``，库里也没有任何 zstd 符号。
+
+.. method:: ZstdFile(std::shared_ptr<FileLike> backend, IOMode mode, int level = -1)
+
+    用 zstd 流包装 backend。``mode`` 取 ``Compress`` 或 ``Decompress``。``level`` 是 zstd 压缩级别，``-1`` 表示使用库默认值，超过 ``ZSTD_maxCLevel()`` 的取值会被夹紧。
+
+.. method:: void abort()
+
+    中止当前流。此后的 ``close()``（含析构时自动调用）将不再写入帧尾：压缩被中断时，后端上留下的文件会明显残缺，而不是"结构完整但内容被悄悄截断"的伪成品。``qZstdCompress()`` 在输入中途失败时会自动调用它。
+
+.. method:: std::int64_t processedBytes() const
+
+    至今与后端交换的原始（压缩后）字节数。
+
+.. method:: bool qZstdCompress(std::shared_ptr<FileLike> input, std::shared_ptr<FileLike> output, int level = -1, int blockSize = 1024 * 8)
+
+    将 ``input`` 压缩为 zstd 流写入 ``output``。输入失败或提前结束时返回 ``false``；失败时已写出的字节仍留在 ``output`` 上，但缺少帧尾，可被识别为截断——清理残留文件的责任在调用方。
+
+    注意：复制长度由复制开始前的 ``size()`` 快照决定。若压缩期间输入仍在增长（例如正在写入的日志文件），新增数据会被静默忽略；调用期间应保持输入稳定。
+
+.. method:: bool qZstdDecompress(std::shared_ptr<FileLike> input, std::shared_ptr<FileLike> output, int blockSize = 1024 * 8)
+
+    将 ``input`` 解压写入 ``output``。多个串接的帧会依次解出；流被截断或损坏时返回 ``false``。
+
+7.1.5 PosixPath
 ++++++++++++++++
 POSIX 路径处理类，用于跨平台规范化与操作文件路径。
 
@@ -3804,7 +3831,7 @@ POSIX 路径处理类，用于跨平台规范化与操作文件路径。
 
     获取当前工作目录的 PosixPath 路径
 
-7.1.4 其他函数
+7.1.6 其他函数
 +++++++++++++++
 .. method:: std::pair<std::string, std::string> safeJoinPath(const std::string &parentDir, const std::string &subPath)
 

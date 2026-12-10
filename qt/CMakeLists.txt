@@ -188,6 +188,14 @@ set(QTNG_QT_MOC_HEADERS
     ${QTNG_QT_DIR}/include/io_utils.h
     ${QTNG_QT_DIR}/src/bridge/eventloop_qt_core_p.h
 )
+
+get_target_property(_qtng_core_defs qtng INTERFACE_COMPILE_DEFINITIONS)
+if(_qtng_core_defs MATCHES "QTNG_HAVE_ZSTD")
+    list(APPEND QTNG_QT_PUBLIC_HEADERS ${QTNG_QT_DIR}/include/zstd.h)
+    list(APPEND QTNG_QT_SOURCES ${QTNG_QT_DIR}/src/zstd.cpp)
+    set(QTNG_QT_HAVE_ZSTD ON)
+endif()
+unset(_qtng_core_defs)
 if(QTNG_QT_VERSION_MAJOR EQUAL 5)
     qt5_wrap_cpp(QTNG_QT_MOC_SOURCES ${QTNG_QT_MOC_HEADERS})
 else()
@@ -217,6 +225,9 @@ target_compile_definitions(qtnetworkng
     PRIVATE
         ${QTNG_QT_XP_COMPILE_DEFS}
 )
+if(QTNG_QT_HAVE_ZSTD)
+    target_compile_definitions(qtnetworkng PUBLIC QTNG_HAVE_ZSTD)
+endif()
 
 target_link_libraries(qtnetworkng
     PUBLIC ${QTNG_QT_LIB}

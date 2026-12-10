@@ -54,6 +54,9 @@
 #ifdef QTNG_HAVE_ZLIB
 #  include "qtng/gzip.h"
 #endif
+#ifdef QTNG_HAVE_ZSTD
+#  include "qtng/zstd.h"
+#endif
 
 #include "qtng/data_channel.h"
 #include "qtng/multi_stream.h"

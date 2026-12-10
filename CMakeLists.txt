@@ -109,9 +109,32 @@ if(QTNG_WITH_SSH AND NOT QTNG_HAVE_CRYPTO)
     set(QTNG_WITH_SSH OFF)
 endif()
 
+set(QTNG_HAVE_ZSTD FALSE)
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(_qtng_zstd QUIET libzstd)
+endif()
+find_path(ZSTD_INCLUDE_DIR zstd.h HINTS ${_qtng_zstd_INCLUDE_DIRS})
+find_library(ZSTD_LIBRARY NAMES zstd HINTS ${_qtng_zstd_LIBRARY_DIRS})
+if(NOT ZSTD_INCLUDE_DIR)
+    foreach(_qtng_include_dir IN LISTS CMAKE_C_IMPLICIT_INCLUDE_DIRECTORIES
+                                     CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
+        if(NOT ZSTD_INCLUDE_DIR AND EXISTS "${_qtng_include_dir}/zstd.h")
+            set(ZSTD_INCLUDE_DIR "${_qtng_include_dir}")
+        endif()
+    endforeach()
+endif()
+if(ZSTD_INCLUDE_DIR AND ZSTD_LIBRARY AND EXISTS "${ZSTD_INCLUDE_DIR}/zstd.h"
+   AND EXISTS "${ZSTD_LIBRARY}")
+    set(QTNG_HAVE_ZSTD TRUE)
+endif()
+
 message(STATUS "qtng features: CRYPTO=${QTNG_HAVE_CRYPTO} HTTP2=${QTNG_WITH_HTTP2} "
                "QUIC=${QTNG_WITH_QUIC} HTTP3=${QTNG_WITH_HTTP3} BT=${QTNG_WITH_BT} SSH=${QTNG_WITH_SSH} "
-               "TYPES=${QTNG_WITH_TYPES}")
+               "TYPES=${QTNG_WITH_TYPES} ZSTD=${QTNG_HAVE_ZSTD}")
+if(NOT QTNG_HAVE_ZSTD)
+    message(STATUS "zstd not found: building without Zstandard support (gzip only)")
+endif()
 
 # ---------------------------------------------------------------------------
 # zlib (required: gzip support, see src/gzip.cpp).
@@ -202,6 +225,10 @@ set(QTNG_SRC
     src/random.cpp
 )
 
+if(QTNG_HAVE_ZSTD)
+    list(APPEND QTNG_SRC src/zstd.cpp)
+endif()
+
 if(QTNG_WITH_HTTP2)
     list(APPEND QTNG_SRC
         src/http2.cpp
@@ -252,6 +279,10 @@ set(QTNG_PUBLIC_INCLUDE
     include/qtng/websocket.h
     include/qtng/mqtt.h
 )
+
+if(QTNG_HAVE_ZSTD)
+    list(APPEND QTNG_PUBLIC_INCLUDE include/qtng/zstd.h)
+endif()
 
 set(QTNG_PRIVATE_INCLUDE
     include/qtng/private/eventloop_p.h
@@ -586,10 +617,16 @@ target_include_directories(qtng
 if(QTNG_HAVE_CRYPTO AND QTNG_SSL_INCLUDE)
     target_include_directories(qtng PRIVATE "${QTNG_SSL_INCLUDE}")
 endif()
+if(QTNG_HAVE_ZSTD)
+    target_include_directories(qtng PRIVATE "${ZSTD_INCLUDE_DIR}")
+endif()
 
 # Compile definitions
 target_compile_definitions(qtng PUBLIC QTNG_NAMESPACE=${QTNG_NAMESPACE})
 target_compile_definitions(qtng PUBLIC QTNG_HAVE_ZLIB)
+if(QTNG_HAVE_ZSTD)
+    target_compile_definitions(qtng PUBLIC QTNG_HAVE_ZSTD)
+endif()
 if(NOT QTNG_HAVE_CRYPTO)
     target_compile_definitions(qtng PUBLIC QTNG_NO_CRYPTO)
 elseif(QTNG_HAVE_SSL_GET_NEGOTIATED_GROUP)
@@ -688,6 +725,9 @@ if(QTNG_HAVE_CRYPTO)
 else()
     target_link_libraries(qtng PUBLIC ZLIB::ZLIB PRIVATE ${OS_EXTRA_LINK})
 endif()
+if(QTNG_HAVE_ZSTD)
+    target_link_libraries(qtng PUBLIC "${ZSTD_LIBRARY}")
+endif()
 
 # Library configuration above; installation below
 if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
@@ -706,15 +746,19 @@ else()
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 endif()
 # Module headers: #include "qtng/coroutine.h", #include "qtng/utils/...", etc.
-# qtng::types is skipped as a whole when the module is disabled.
+# qtng::types and zstd.h are skipped as a whole when the module is disabled.
 if(QTNG_WITH_TYPES)
     install(DIRECTORY include/qtng
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-        FILES_MATCHING PATTERN "*.h")
+        FILES_MATCHING PATTERN "*.h" PATTERN "zstd.h" EXCLUDE)
 else()
     install(DIRECTORY include/qtng
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-        FILES_MATCHING PATTERN "*.h" PATTERN "types" EXCLUDE)
+        FILES_MATCHING PATTERN "*.h" PATTERN "types" EXCLUDE PATTERN "zstd.h" EXCLUDE)
+endif()
+if(QTNG_HAVE_ZSTD)
+    install(FILES include/qtng/zstd.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qtng)
 endif()
 
 # Optional qtng/rpc sublibrary (wire-compatible with the legacy lafrpc/cpp).

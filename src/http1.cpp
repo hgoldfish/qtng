@@ -145,7 +145,9 @@ vector<HttpHeader> Http1Protocol::makeHeaders(HttpSessionPrivate *session, HttpR
         allHeaders.push_back(HttpHeader("Accept-Language", string("en-US,en;q=0.5")));
     }
     if (!request.hasHeader("Accept-Encoding")) {
-#ifdef QTNG_HAVE_ZLIB
+#ifdef QTNG_HAVE_ZSTD
+        allHeaders.push_back(HttpHeader("Accept-Encoding", string("gzip, deflate, zstd")));
+#elif defined(QTNG_HAVE_ZLIB)
         allHeaders.push_back(HttpHeader("Accept-Encoding", string("gzip, deflate")));
 #else
         allHeaders.push_back(HttpHeader("Accept-Encoding", string("identity")));

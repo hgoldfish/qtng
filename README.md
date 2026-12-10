@@ -38,6 +38,7 @@ Features
 * `WebSocketConnection` implements WebSocket client/server.
 * `MqttClient` implements an MQTT 3.1.1 client (QoS 0/1/2, Will, TLS) in `qtng/mqtt.h`.
 * `MsgPackStream` is a MessagePack implementation.
+* `ZstdFile` provides streaming Zstandard compression/decompression (plus HTTP `Content-Encoding: zstd` decoding) when libzstd is found at configure time.
 * `BencodeStream` / `Bencode` encode and decode BitTorrent bencode (torrents, trackers, DHT).
 * `DhtNode` implements BitTorrent DHT (BEP-5) with pluggable `DhtStore` (memory / LMDB).
 * `TorrentSession` implements a BitTorrent core download stack (peer wire, HTTP/UDP trackers, DHT + µTP/TCP) in `qtng/bt.h`.
@@ -123,6 +124,7 @@ Dependencies
 
 * **C++11** compiler for the library (GCC, Clang, MSVC); C++17 is required only to build the bundled unit tests, which are off by default (`-DQTNG_BUILD_TESTS=ON`)
 * **zlib** (system library, for gzip support)
+* **zstd** (system library, optional): when found by CMake, enables `ZstdFile` and `qtng/zstd.h` plus HTTP `Content-Encoding: zstd` decoding. Without it the build simply omits the zstd module.
 * **OpenSSL 1.1.1+ or LibreSSL** for TLS/crypto (optional):
   * Initialize the LibreSSL submodule under `3rdparty/libressl/` to build a bundled copy (`git submodule update --init 3rdparty/libressl`), or
   * Install system OpenSSL development packages (e.g. `libssl-dev` on Debian/Ubuntu)
@@ -146,7 +148,7 @@ Supported Platforms
 
 Linux, Android, macOS, Windows, and OpenBSD are supported.
 
-GZip compression requires zlib on all platforms.
+GZip compression requires zlib on all platforms. Zstandard compression (and HTTP `Content-Encoding: zstd` decoding) is available when libzstd is found at configure time.
 
 qtng uses boost::context-style asm on arm, arm64, x86, and amd64; other architectures fall back to ucontext or Windows fibers.
 

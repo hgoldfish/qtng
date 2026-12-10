@@ -38,6 +38,7 @@
 #include "qtng/lmdb.h"
 #include "qtng/random.h"
 #include "qtng/gzip.h"
+#include "qtng/zstd.h"
 #include "qtng/private/eventloop_p.h"
 #include "qtng/private/coroutine_p.h"
 #include "qtng/private/coroutine_utils_p.h"

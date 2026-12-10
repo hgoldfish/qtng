@@ -1,6 +1,9 @@
 #ifdef QTNG_HAVE_ZLIB
 #include "qtng/gzip.h"
 #endif
+#ifdef QTNG_HAVE_ZSTD
+#include "qtng/zstd.h"
+#endif
 #ifndef QTNG_NO_CRYPTO
 #include "qtng/ssl.h"
 #endif
@@ -656,18 +659,28 @@ shared_ptr<FileLike> HttpResponse::bodyAsFile(bool processGzip, bool processChun
     if (processGzip) {
         const string &contentEncodingHeader = header("Content-Encoding");
         const string &transferEncodingHeader = header("Transfer-Encoding");
+        bool decoded = false;
 #ifdef QTNG_HAVE_ZLIB
         if (contentEncodingHeader == string("gzip")
             || contentEncodingHeader == string("deflate")) {
             removeHeader("Content-Encoding");
             bodyFile = make_shared<GzipFile>(bodyFile, GzipFile::Decompress);
+            decoded = true;
         } else if (transferEncodingHeader == string("gzip")
                    || transferEncodingHeader == string("deflate")) {
             removeHeader("Transfer-Encoding");
             bodyFile = make_shared<GzipFile>(bodyFile, GzipFile::Decompress);
-        } else
+            decoded = true;
+        }
 #endif
-                if (!contentEncodingHeader.empty() || !transferEncodingHeader.empty()) {
+#ifdef QTNG_HAVE_ZSTD
+        if (!decoded && utils::toLower(contentEncodingHeader) == string("zstd")) {
+            removeHeader("Content-Encoding");
+            bodyFile = make_shared<ZstdFile>(bodyFile, ZstdFile::Decompress);
+            decoded = true;
+        }
+#endif
+        if (!decoded && (!contentEncodingHeader.empty() || !transferEncodingHeader.empty())) {
             ngWarning() << "unsupported content encoding:" << contentEncodingHeader << transferEncodingHeader;
         }
     }
@@ -686,12 +699,20 @@ string HttpResponse::body()
     bool ok;
     const string &data = bodyFile->readall(&ok);
     if (!ok) {
+        bool decodingError = false;
 #ifdef QTNG_HAVE_ZLIB
         if (dynamic_pointer_cast<GzipFile>(bodyFile)) {
-            setError(new ContentDecodingError());
-        } else
+            decodingError = true;
+        }
 #endif
-                if (dynamic_pointer_cast<ChunkedBodyFile>(bodyFile)) {
+#ifdef QTNG_HAVE_ZSTD
+        if (dynamic_pointer_cast<ZstdFile>(bodyFile)) {
+            decodingError = true;
+        }
+#endif
+        if (decodingError) {
+            setError(new ContentDecodingError());
+        } else if (dynamic_pointer_cast<ChunkedBodyFile>(bodyFile)) {
             RequestError *error = nullptr;
             error = toRequestError(dynamic_pointer_cast<ChunkedBodyFile>(bodyFile)->error());
             if (error) {

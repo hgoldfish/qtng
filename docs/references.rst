@@ -4015,7 +4015,34 @@ Gzip/deflate adapter that wraps a ``FileLike`` backend with transparent zlib com
 
     Note: the copied length is fixed by a ``size()`` snapshot taken before the copy starts. If the input keeps growing while the compression runs (for example an active log file), the appended data is silently not included; keep the input stable for the duration of the call.
 
-7.1.4 PosixPath
+7.1.4 ZstdFile
+++++++++++++++
+
+Zstandard adapter that wraps a ``FileLike`` backend with transparent zstd compression/decompression. Only built when CMake finds libzstd; without it ``qtng/zstd.h`` is not included by ``<qtng.h>`` and no zstd symbol exists in the library.
+
+.. method:: ZstdFile(std::shared_ptr<FileLike> backend, IOMode mode, int level = -1)
+
+    Wrap backend in a zstd stream. ``mode`` is ``Compress`` or ``Decompress``. ``level`` is the zstd compression level; ``-1`` selects the library default and values above ``ZSTD_maxCLevel()`` are clamped.
+
+.. method:: void abort()
+
+    Abort the current stream. Subsequent ``close()`` -- including the one issued by the destructor -- skips writing the frame epilogue, so an interrupted compression leaves an obviously truncated file on the backend instead of one that looks structurally complete but silently ends early. ``qZstdCompress()`` calls this automatically when its input fails midway.
+
+.. method:: std::int64_t processedBytes() const
+
+    Number of raw (compressed) bytes exchanged with the backend so far.
+
+.. method:: bool qZstdCompress(std::shared_ptr<FileLike> input, std::shared_ptr<FileLike> output, int level = -1, int blockSize = 1024 * 8)
+
+    Compress ``input`` into a zstd stream written to ``output``. Returns ``false`` if the input fails or ends early; on failure the bytes already written stay on ``output`` but without the frame epilogue, so they are detectable as truncated -- the caller is responsible for discarding or truncating the leftover.
+
+    Note: the copied length is fixed by a ``size()`` snapshot taken before the copy starts. If the input keeps growing while the compression runs (for example an active log file), the appended data is silently not included; keep the input stable for the duration of the call.
+
+.. method:: bool qZstdDecompress(std::shared_ptr<FileLike> input, std::shared_ptr<FileLike> output, int blockSize = 1024 * 8)
+
+    Decompress ``input`` into ``output``. Concatenated frames are decoded in sequence; a truncated or corrupt stream makes the call return ``false``.
+
+7.1.5 PosixPath
 +++++++++++++++++
 
 POSIX-compliant path handling for cross-platform file operations.
@@ -4168,7 +4195,7 @@ POSIX-compliant path handling for cross-platform file operations.
 
     Get current working directory.
 
-7.1.5 Additional Functions
+7.1.6 Additional Functions
 +++++++++++++++++++++++++++
 
 .. method:: std::pair<std::string, std::string> safeJoinPath(const std::string &parentDir, const std::string &subPath)
