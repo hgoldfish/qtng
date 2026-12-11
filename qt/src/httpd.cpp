@@ -9,27 +9,29 @@ using namespace QTNETWORKNG_NAMESPACE;
 using namespace qtng_bridge;
 
 namespace qtng_bridge {
+namespace {
 
-QTNG_NAMESPACE::PosixPath toCorePosixPath(const QDir &dir)
+QTNG_NAMESPACE::Path toCorePath(const QDir &dir)
 {
-    return QTNG_NAMESPACE::PosixPath(toStdString(dir.path()));
+    return QTNG_NAMESPACE::Path(toStdString(dir.path()));
 }
 
-QTNG_NAMESPACE::PosixPath toCorePosixPath(const QFileInfo &fileInfo)
+QTNG_NAMESPACE::Path toCorePath(const QFileInfo &fileInfo)
 {
-    return QTNG_NAMESPACE::PosixPath(toStdString(fileInfo.absoluteFilePath()));
+    return QTNG_NAMESPACE::Path(toStdString(fileInfo.absoluteFilePath()));
 }
 
-QDir toQtDir(const QTNG_NAMESPACE::PosixPath &path)
+QDir toQtDir(const QTNG_NAMESPACE::Path &path)
 {
     return QDir(toQString(path.path()));
 }
 
-QFileInfo toQtFileInfo(const QTNG_NAMESPACE::PosixPath &path)
+QFileInfo toQtFileInfo(const QTNG_NAMESPACE::Path &path)
 {
     return QFileInfo(toQString(path.path()));
 }
 
+}  // namespace
 }  // namespace qtng_bridge
 
 namespace QTNETWORKNG_NAMESPACE {
@@ -108,19 +110,19 @@ public:
     string tryToHandleMagicCodeCore(bool &done) { return QTNG_NAMESPACE::BaseHttpRequestHandler::tryToHandleMagicCode(done); }
 
     // non-virtual static-file helpers, called from the Qt default implementations.
-    shared_ptr<QTNG_NAMESPACE::FileLike> serveStaticFilesCore(const QTNG_NAMESPACE::PosixPath &dir, const string &subPath)
+    shared_ptr<QTNG_NAMESPACE::FileLike> serveStaticFilesCore(const QTNG_NAMESPACE::Path &dir, const string &subPath)
     {
         return QTNG_NAMESPACE::StaticHttpRequestHandler::serveStaticFiles(dir, subPath);
     }
-    shared_ptr<QTNG_NAMESPACE::FileLike> listDirectoryCore(const QTNG_NAMESPACE::PosixPath &dir, const string &displayDir)
+    shared_ptr<QTNG_NAMESPACE::FileLike> listDirectoryCore(const QTNG_NAMESPACE::Path &dir, const string &displayDir)
     {
         return QTNG_NAMESPACE::StaticHttpRequestHandler::listDirectory(dir, displayDir);
     }
-    bool loadMissingFileCore(const QTNG_NAMESPACE::PosixPath &fileInfo)
+    bool loadMissingFileCore(const QTNG_NAMESPACE::Path &fileInfo)
     {
         return QTNG_NAMESPACE::StaticHttpRequestHandler::loadMissingFile(fileInfo);
     }
-    QTNG_NAMESPACE::PosixPath getIndexFileCore(const QTNG_NAMESPACE::PosixPath &dir)
+    QTNG_NAMESPACE::Path getIndexFileCore(const QTNG_NAMESPACE::Path &dir)
     {
         return QTNG_NAMESPACE::StaticHttpRequestHandler::getIndexFile(dir);
     }
@@ -213,23 +215,23 @@ public:
     bool switchToWebSocket() override { return q->switchToWebSocket(); }
     string tryToHandleMagicCode(bool &done) override { return toStdString(q->tryToHandleMagicCode(done)); }
 
-    shared_ptr<QTNG_NAMESPACE::FileLike> serveStaticFiles(const QTNG_NAMESPACE::PosixPath &dir, const string &subPath) override
+    shared_ptr<QTNG_NAMESPACE::FileLike> serveStaticFiles(const QTNG_NAMESPACE::Path &dir, const string &subPath) override
     {
         return toCoreFileLike(static_cast<QTNETWORKNG_NAMESPACE::StaticHttpRequestHandler *>(q)
                                       ->serveStaticFiles(toQtDir(dir), toQString(subPath)));
     }
-    shared_ptr<QTNG_NAMESPACE::FileLike> listDirectory(const QTNG_NAMESPACE::PosixPath &dir, const string &displayDir) override
+    shared_ptr<QTNG_NAMESPACE::FileLike> listDirectory(const QTNG_NAMESPACE::Path &dir, const string &displayDir) override
     {
         return toCoreFileLike(static_cast<QTNETWORKNG_NAMESPACE::StaticHttpRequestHandler *>(q)
                                       ->listDirectory(toQtDir(dir), toQString(displayDir)));
     }
-    bool loadMissingFile(const QTNG_NAMESPACE::PosixPath &fileInfo) override
+    bool loadMissingFile(const QTNG_NAMESPACE::Path &fileInfo) override
     {
         return static_cast<QTNETWORKNG_NAMESPACE::StaticHttpRequestHandler *>(q)->loadMissingFile(toQtFileInfo(fileInfo));
     }
-    QTNG_NAMESPACE::PosixPath getIndexFile(const QTNG_NAMESPACE::PosixPath &dir) override
+    QTNG_NAMESPACE::Path getIndexFile(const QTNG_NAMESPACE::Path &dir) override
     {
-        return toCorePosixPath(static_cast<QTNETWORKNG_NAMESPACE::StaticHttpRequestHandler *>(q)
+        return toCorePath(static_cast<QTNETWORKNG_NAMESPACE::StaticHttpRequestHandler *>(q)
                                        ->getIndexFile(toQtDir(dir)));
     }
 
@@ -453,25 +455,25 @@ QByteArray BaseHttpRequestHandler::tryToHandleMagicCode(bool &done)
 QSharedPointer<FileLike> StaticHttpRequestHandler::serveStaticFiles(const QDir &dir, const QString &subPath)
 {
     coreBridge->setEnableDirectoryListing(enableDirectoryListing);
-    const shared_ptr<QTNG_NAMESPACE::FileLike> core = coreBridge->serveStaticFilesCore(toCorePosixPath(dir), toStdString(subPath));
+    const shared_ptr<QTNG_NAMESPACE::FileLike> core = coreBridge->serveStaticFilesCore(toCorePath(dir), toStdString(subPath));
     return toQtFileLike(core);
 }
 
 QSharedPointer<FileLike> StaticHttpRequestHandler::listDirectory(const QDir &dir, const QString &displayDir)
 {
     const shared_ptr<QTNG_NAMESPACE::FileLike> core =
-            coreBridge->listDirectoryCore(toCorePosixPath(dir), toStdString(displayDir));
+            coreBridge->listDirectoryCore(toCorePath(dir), toStdString(displayDir));
     return toQtFileLike(core);
 }
 
 bool StaticHttpRequestHandler::loadMissingFile(const QFileInfo &fileInfo)
 {
-    return coreBridge->loadMissingFileCore(toCorePosixPath(fileInfo));
+    return coreBridge->loadMissingFileCore(toCorePath(fileInfo));
 }
 
 QFileInfo StaticHttpRequestHandler::getIndexFile(const QDir &dir)
 {
-    return toQtFileInfo(coreBridge->getIndexFileCore(toCorePosixPath(dir)));
+    return toQtFileInfo(coreBridge->getIndexFileCore(toCorePath(dir)));
 }
 
 void SimpleHttpRequestHandler::doGET()
