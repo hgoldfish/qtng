@@ -26,17 +26,6 @@
 #include <windows.h>
 #endif
 
-// std::filesystem requires C++17. The header may exist on GCC 8+ even when
-// compiling as C++11; only enable it when the language mode actually supports it.
-#if defined(__has_include)
-#  if __has_include(<filesystem>) && (__cplusplus >= 201703L) && !(defined(__GNUC__) && __GNUC__ < 8)
-#    include <filesystem>
-#    define QTNG_HAS_STD_FILESYSTEM 1
-#  endif
-#endif
-#if defined(QTNG_HAS_STD_FILESYSTEM)
-#  include <system_error>
-#endif
 #include "qtng/io_utils.h"
 #include "qtng/coroutine_utils.h"
 #include "qtng/utils/string_utils.h"
@@ -87,15 +76,17 @@ int openModeint(const string &mode, bool *append)
 }
 #endif
 
-// Split a path into components, skipping empty segments (like Qt's
-// QString::split("/", Qt::SkipEmptyParts)). Used by both PathFs::relative
-// (QDir::relativeFilePath semantics) and PosixPath.
-vector<string> splitPathSkipEmpty(const string &path)
+bool isSeparatorChar(char ch)
+{
+    return ch == '/' || ch == '\\';
+}
+
+vector<string> splitPathSkipEmpty(const string &path, char separator)
 {
     vector<string> parts;
     size_t start = 0;
     while (start <= path.size()) {
-        const size_t pos = path.find('/', start);
+        const size_t pos = path.find(separator, start);
         const size_t end = (pos == string::npos) ? path.size() : pos;
         if (end > start) {
             parts.push_back(path.substr(start, end - start));
@@ -108,16 +99,49 @@ vector<string> splitPathSkipEmpty(const string &path)
     return parts;
 }
 
-// Compute "absPath relative to absBase" the way QDir::relativeFilePath does:
-// common prefix is dropped, up-levels are rendered with a trailing slash
-// ("../"), and a single "." is returned when both paths are equal.
-string relativeFromComponents(const string &absPath, const string &absBase)
+vector<string> splitPathSkipEmptyEither(const string &path)
 {
-    if (absPath == absBase) {
+    vector<string> parts;
+    size_t start = 0;
+    while (start <= path.size()) {
+        size_t pos = string::npos;
+        for (size_t i = start; i < path.size(); ++i) {
+            if (isSeparatorChar(path[i])) {
+                pos = i;
+                break;
+            }
+        }
+        const size_t end = (pos == string::npos) ? path.size() : pos;
+        if (end > start) {
+            parts.push_back(path.substr(start, end - start));
+        }
+        if (pos == string::npos) {
+            break;
+        }
+        start = pos + 1;
+    }
+    return parts;
+}
+
+vector<string> componentsWithoutDots(const vector<string> &parts)
+{
+    vector<string> out;
+    out.reserve(parts.size());
+    for (const string &part : parts) {
+        if (part != ".") {
+            out.push_back(part);
+        }
+    }
+    return out;
+}
+
+string relativeFromComponents(const vector<string> &destIn, const vector<string> &srcIn)
+{
+    const vector<string> dest = componentsWithoutDots(destIn);
+    const vector<string> src = componentsWithoutDots(srcIn);
+    if (dest == src) {
         return ".";
     }
-    const vector<string> dest = splitPathSkipEmpty(absPath);
-    const vector<string> src = splitPathSkipEmpty(absBase);
     size_t common = 0;
     const size_t minSize = min(dest.size(), src.size());
     while (common < minSize && dest[common] == src[common]) {
@@ -125,10 +149,13 @@ string relativeFromComponents(const string &absPath, const string &absBase)
     }
     string result;
     for (size_t i = common; i < src.size(); ++i) {
-        result += "../";
+        if (!result.empty()) {
+            result += '/';
+        }
+        result += "..";
     }
     for (size_t i = common; i < dest.size(); ++i) {
-        if (!result.empty() && result.back() != '/') {
+        if (!result.empty()) {
             result += '/';
         }
         result += dest[i];
@@ -136,202 +163,43 @@ string relativeFromComponents(const string &absPath, const string &absBase)
     return result.empty() ? "." : result;
 }
 
-}  // namespace
-
-namespace PathFs {
-
-#if defined(QTNG_HAS_STD_FILESYSTEM)
-
-bool isRegularFile(const string &path)
+bool isProperChildRelative(const string &rel)
 {
-    error_code ec;
-    return filesystem::is_regular_file(filesystem::path(path), ec);
-}
-
-bool isDirectory(const string &path)
-{
-    error_code ec;
-    return filesystem::is_directory(filesystem::path(path), ec);
-}
-
-bool isSymlink(const string &path)
-{
-    error_code ec;
-    return filesystem::is_symlink(filesystem::path(path), ec);
-}
-
-bool isAbsolute(const string &path)
-{
-    return filesystem::path(path).is_absolute();
-}
-
-bool exists(const string &path)
-{
-    error_code ec;
-    return filesystem::exists(filesystem::path(path), ec);
-}
-
-int64_t fileSize(const string &path)
-{
-    error_code ec;
-    const uintmax_t sz = filesystem::file_size(filesystem::path(path), ec);
-    return ec ? -1 : static_cast<int64_t>(sz);
-}
-
-string parentPath(const string &path)
-{
-    return filesystem::path(path).parent_path().string();
-}
-
-string filename(const string &path)
-{
-    return filesystem::path(path).filename().string();
-}
-
-string stem(const string &path)
-{
-    return filesystem::path(path).stem().string();
-}
-
-string extension(const string &path)
-{
-    return filesystem::path(path).extension().string();
-}
-
-string absolute(const string &path)
-{
-    error_code ec;
-    const filesystem::path abs = filesystem::absolute(filesystem::path(path), ec);
-    return ec ? path : abs.string();
-}
-
-string relative(const string &path, const string &base)
-{
-    error_code ec;
-    const filesystem::path ap = filesystem::weakly_canonical(filesystem::path(path), ec);
-    if (ec) {
-        return string();
+    if (rel.empty() || rel == ".") {
+        return false;
     }
-    const filesystem::path ab = filesystem::weakly_canonical(filesystem::path(base), ec);
-    if (ec) {
-        return string();
+    if (rel == ".." || utils::startsWith(rel, "../")) {
+        return false;
     }
-    return relativeFromComponents(ap.string(), ab.string());
+    return true;
 }
 
-bool isChildOf(const string &path, const string &base)
+string parentNativePath(const string &path)
 {
-    error_code ec;
-    const filesystem::path rel = filesystem::relative(filesystem::path(path), filesystem::path(base), ec);
-    return !ec && !rel.empty() && rel.string()[0] != '.';
-}
-
-int64_t lastWriteTimeMsecs(const string &path)
-{
-    error_code ec;
-    const filesystem::file_time_type ft = filesystem::last_write_time(filesystem::path(path), ec);
-    if (ec) {
-        return -1;
-    }
-    using chrono::time_point_cast;
-    const chrono::system_clock::time_point sctp = time_point_cast<chrono::system_clock::duration>(
-            ft - filesystem::file_time_type::clock::now() + chrono::system_clock::now());
-    return chrono::duration_cast<chrono::milliseconds>(sctp.time_since_epoch()).count();
-}
-
-vector<string> listDirectory(const string &path)
-{
-    vector<string> result;
-    error_code ec;
-    for (const filesystem::directory_entry &entry : filesystem::directory_iterator(filesystem::path(path), ec)) {
-        result.push_back(entry.path().filename().string());
-    }
-    return result;
-}
-
-bool createDirectory(const string &path)
-{
-    error_code ec;
-    filesystem::create_directory(filesystem::path(path), ec);
-    return !ec;
-}
-
-bool createDirectories(const string &path)
-{
-    error_code ec;
-    filesystem::create_directories(filesystem::path(path), ec);
-    return !ec;
-}
-
-string currentPath()
-{
-    error_code ec;
-    const filesystem::path p = filesystem::current_path(ec);
-    return ec ? string() : p.string();
-}
-
-#else  // !QTNG_HAS_STD_FILESYSTEM
-
-namespace {
-
-string normalizePath(string path)
-{
-    const bool absolute = !path.empty() && path[0] == '/';
-    vector<string> parts;
-    size_t i = 0;
-    while (i <= path.size()) {
-        const size_t j = path.find('/', i);
-        const size_t end = (j == string::npos) ? path.size() : j;
-        const string seg = path.substr(i, end - i);
-        if (!seg.empty() && seg != ".") {
-            if (seg == "..") {
-                if (!parts.empty() && parts.back() != "..") {
-                    parts.pop_back();
-                } else if (!absolute) {
-                    parts.push_back("..");
-                }
-            } else {
-                parts.push_back(seg);
-            }
-        }
-        if (j == string::npos) {
-            break;
-        }
-        i = j + 1;
-    }
-    if (parts.empty()) {
-        return absolute ? "/" : string();
-    }
-    string result;
-    for (size_t k = 0; k < parts.size(); ++k) {
-        if (k > 0) {
-            result += '/';
-        }
-        result += parts[k];
-    }
-    if (absolute) {
-        result.insert(result.begin(), '/');
-    }
-    return result;
-}
-
-string pathFilename(const string &path)
-{
-    if (path.empty() || path == "/") {
+    if (path.empty()) {
         return string();
     }
     size_t end = path.size();
-    while (end > 0 && path[end - 1] == '/') {
+    while (end > 0 && isSeparatorChar(path[end - 1])) {
         --end;
     }
     if (end == 0) {
+        return path.substr(0, 1);
+    }
+    size_t pos = string::npos;
+    for (size_t i = end; i > 0; --i) {
+        if (isSeparatorChar(path[i - 1])) {
+            pos = i - 1;
+            break;
+        }
+    }
+    if (pos == string::npos) {
         return string();
     }
-    const size_t pos = path.rfind('/', end - 1);
-    if (pos == string::npos) {
-        return path.substr(0, end);
+    if (pos == 0) {
+        return path.substr(0, 1);
     }
-    return path.substr(pos + 1, end - pos - 1);
+    return path.substr(0, pos);
 }
 
 #ifdef NG_OS_UNIX
@@ -354,6 +222,8 @@ bool win32Attributes(const string &path, DWORD *attr)
 #endif
 
 }  // namespace
+
+namespace PathFs {
 
 bool isRegularFile(const string &path)
 {
@@ -397,19 +267,6 @@ bool isSymlink(const string &path)
 #endif
 }
 
-bool isAbsolute(const string &path)
-{
-#ifdef NG_OS_WIN
-    if (path.size() >= 2 && path[1] == ':') {
-        return true;
-    }
-    if (path.size() >= 2 && path[0] == '\\' && path[1] == '\\') {
-        return true;
-    }
-#endif
-    return !path.empty() && path[0] == '/';
-}
-
 bool exists(const string &path)
 {
     return isRegularFile(path) || isDirectory(path) || isSymlink(path);
@@ -436,97 +293,6 @@ int64_t fileSize(const string &path)
     (void)path;
     return -1;
 #endif
-}
-
-string parentPath(const string &path)
-{
-    if (path.empty() || path == "/") {
-        return path == "/" ? "/" : string();
-    }
-    size_t end = path.size();
-    while (end > 0 && path[end - 1] == '/') {
-        --end;
-    }
-    if (end == 0) {
-        return "/";
-    }
-    const size_t pos = path.rfind('/', end - 1);
-    if (pos == string::npos) {
-        return string();
-    }
-    if (pos == 0) {
-        return "/";
-    }
-    return path.substr(0, pos);
-}
-
-string filename(const string &path)
-{
-    return pathFilename(path);
-}
-
-string stem(const string &path)
-{
-    const string name = pathFilename(path);
-    const size_t dot = name.rfind('.');
-    if (dot == string::npos || dot == 0) {
-        return name;
-    }
-    return name.substr(0, dot);
-}
-
-string extension(const string &path)
-{
-    const string name = pathFilename(path);
-    const size_t dot = name.rfind('.');
-    if (dot == string::npos || dot == 0) {
-        return string();
-    }
-    return name.substr(dot);
-}
-
-string absolute(const string &path)
-{
-    if (path.empty()) {
-        return string();
-    }
-    if (isAbsolute(path)) {
-        return normalizePath(path);
-    }
-#ifdef NG_OS_UNIX
-    char cwd[PATH_MAX];
-    if (!::getcwd(cwd, sizeof(cwd))) {
-        return normalizePath(path);
-    }
-    string result = cwd;
-    if (result.back() != '/') {
-        result += '/';
-    }
-    result += path;
-    return normalizePath(result);
-#elif defined(NG_OS_WIN)
-    char buf[MAX_PATH];
-    const DWORD len = GetFullPathNameA(path.c_str(), MAX_PATH, buf, nullptr);
-    if (len == 0 || len >= MAX_PATH) {
-        return normalizePath(path);
-    }
-    return string(buf);
-#else
-    return normalizePath(path);
-#endif
-}
-
-string relative(const string &path, const string &base)
-{
-    const string absPath = normalizePath(absolute(path));
-    const string absBase = normalizePath(absolute(base));
-    return relativeFromComponents(absPath, absBase);
-}
-
-bool isChildOf(const string &path, const string &base)
-{
-    const string rel = relative(path, base);
-    return !rel.empty() && rel != "." && rel[0] != '.';
 }
 
 int64_t lastWriteTimeMsecs(const string &path)
@@ -612,7 +378,7 @@ bool createDirectories(const string &path)
     if (isDirectory(path)) {
         return true;
     }
-    const string parent = parentPath(path);
+    const string parent = parentNativePath(path);
     if (!parent.empty() && parent != path && !isDirectory(parent)) {
         if (!createDirectories(parent)) {
             return false;
@@ -640,8 +406,6 @@ string currentPath()
     return string();
 #endif
 }
-
-#endif  // QTNG_HAS_STD_FILESYSTEM
 
 }  // namespace PathFs
 
@@ -1356,37 +1120,440 @@ shared_ptr<FileLike> Pipe::fileToWrite(bool)
     return make_shared<FileToWrite>(d);
 }
 
-struct PosixPathPrivate
+namespace {
+
+bool looksLikeWindowsPath(const string &path)
 {
-    explicit PosixPathPrivate(string pathIn)
-        : path(std::move(pathIn))
-        , parts(splitPathSkipEmpty(path))
+    if (path.find('\\') != string::npos) {
+        return true;
+    }
+    if (path.size() >= 2 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z'))
+        && path[1] == ':') {
+        return true;
+    }
+    if (path.size() >= 2 && path[0] == '/' && path[1] == '/') {
+        return true;
+    }
+    return false;
+}
+
+char detectSeparator(const string &path, const string &root)
+{
+    for (char ch : root) {
+        if (isSeparatorChar(ch)) {
+            return ch;
+        }
+    }
+    for (char ch : path) {
+        if (isSeparatorChar(ch)) {
+            return ch;
+        }
+    }
+    return '/';
+}
+
+char defaultPlatformSeparator()
+{
+#ifdef NG_OS_WIN
+    return '\\';
+#else
+    return '/';
+#endif
+}
+
+struct RootParse
+{
+    string root;
+    string remainder;
+    char separator;
+    bool foldDotDot;
+};
+
+RootParse parseRoot(const string &path)
+{
+    RootParse result;
+    result.separator = detectSeparator(path, string());
+    result.foldDotDot = true;
+    if (path.empty()) {
+        return result;
+    }
+
+    if (path.size() >= 4 && path[0] == '\\' && path[1] == '\\'
+        && (path[2] == '?' || path[2] == '.') && path[3] == '\\') {
+        result.foldDotDot = (path[2] != '?');
+        result.separator = '\\';
+        if (path[2] == '?' && path.size() >= 7
+            && ((path[4] >= 'A' && path[4] <= 'Z') || (path[4] >= 'a' && path[4] <= 'z'))
+            && path[5] == ':' && path[6] == '\\') {
+            result.root = path.substr(0, 7);
+            result.remainder = path.substr(7);
+            return result;
+        }
+        result.root = path.substr(0, 4);
+        result.remainder = path.substr(4);
+        return result;
+    }
+
+    if (path.size() >= 2 && path[0] == '\\' && path[1] == '\\') {
+        result.separator = '\\';
+        const size_t serverEnd = path.find('\\', 2);
+        if (serverEnd == string::npos || serverEnd == 2) {
+            result.root = path;
+            return result;
+        }
+        const size_t shareEnd = path.find('\\', serverEnd + 1);
+        if (shareEnd == string::npos) {
+            result.root = path;
+            return result;
+        }
+        result.root = path.substr(0, shareEnd);
+        result.remainder = path.substr(shareEnd + 1);
+        return result;
+    }
+
+    if (path.size() >= 2 && path[0] == '/' && path[1] == '/') {
+        result.separator = '/';
+        const size_t serverEnd = path.find('/', 2);
+        if (serverEnd == string::npos || serverEnd == 2) {
+            result.root = path;
+            return result;
+        }
+        const size_t shareEnd = path.find('/', serverEnd + 1);
+        if (shareEnd == string::npos) {
+            result.root = path;
+            return result;
+        }
+        result.root = path.substr(0, shareEnd);
+        result.remainder = path.substr(shareEnd + 1);
+        return result;
+    }
+
+    if (path.size() >= 2
+        && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z'))
+        && path[1] == ':') {
+        if (path.size() >= 3 && isSeparatorChar(path[2])) {
+            result.separator = path[2];
+            result.root = path.substr(0, 3);
+            result.root[2] = result.separator;
+            result.remainder = path.substr(3);
+        } else {
+            result.root = path.substr(0, 2);
+            result.remainder = path.substr(2);
+            result.separator = detectSeparator(path, result.root);
+        }
+        return result;
+    }
+
+    if (isSeparatorChar(path[0])) {
+        result.separator = path[0];
+        result.root = string(1, path[0]);
+        result.remainder = path.substr(1);
+        return result;
+    }
+
+    result.separator = detectSeparator(path, string());
+    result.remainder = path;
+    return result;
+}
+
+string rebuildPath(const string &root, char separator, const vector<string> &parts)
+{
+    if (parts.empty()) {
+        return root;
+    }
+    string result = root;
+    const bool driveRelative = root.size() == 2 && root[1] == ':';
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (driveRelative && i == 0 && result.size() == 2) {
+            result += parts[i];
+            continue;
+        }
+        if (result.empty() || isSeparatorChar(result.back())) {
+            result += parts[i];
+        } else {
+            result += separator;
+            result += parts[i];
+        }
+    }
+    return result;
+}
+
+string toSeparatorForm(const string &root, const vector<string> &parts, char separator)
+{
+    string outRoot = root;
+    for (size_t i = 0; i < outRoot.size(); ++i) {
+        if (isSeparatorChar(outRoot[i])) {
+            outRoot[i] = separator;
+        }
+    }
+    return rebuildPath(outRoot, separator, parts);
+}
+
+}  // namespace
+
+struct PathPrivate
+{
+    string raw;
+    string root;
+    char separator;
+    vector<string> parts;
+    bool foldDotDot;
+
+    PathPrivate()
+        : separator(defaultPlatformSeparator())
+        , foldDotDot(true)
     {
-        for (string &part : parts) {
-            if (utils::trimmed(part) == ".") {
-                part = ".";
-            } else if (utils::trimmed(part) == "..") {
-                part = "..";
+    }
+
+    explicit PathPrivate(const string &pathIn, bool posixOnly)
+        : raw(pathIn)
+        , separator('/')
+        , foldDotDot(true)
+    {
+        if (posixOnly) {
+            if (pathIn.empty()) {
+                return;
             }
+            if (pathIn[0] == '/') {
+                root = "/";
+                parts = splitPathSkipEmpty(pathIn.substr(1), '/');
+            } else {
+                parts = splitPathSkipEmpty(pathIn, '/');
+            }
+            separator = '/';
+            return;
+        }
+
+        const RootParse parsed = parseRoot(pathIn);
+        root = parsed.root;
+        separator = parsed.separator;
+        foldDotDot = parsed.foldDotDot;
+        parts = splitPathSkipEmptyEither(parsed.remainder);
+        if (foldDotDot) {
+            vector<string> folded;
+            for (const string &part : parts) {
+                if (part == ".") {
+                    continue;
+                }
+                if (part == "..") {
+                    if (!folded.empty() && folded.back() != "..") {
+                        folded.pop_back();
+                    } else if (root.empty() || (root.size() == 2 && root[1] == ':')) {
+                        folded.push_back("..");
+                    }
+                } else {
+                    folded.push_back(part);
+                }
+            }
+            parts.swap(folded);
+        }
+        raw = rebuildPath(root, separator, parts);
+        if (raw.empty() && !pathIn.empty()) {
+            raw = ".";
         }
     }
 
-    string path;
-    vector<string> parts;
+    bool isAbsolute() const
+    {
+        if (root.empty()) {
+            return false;
+        }
+        if (root.size() == 2 && root[1] == ':') {
+            return false;
+        }
+        return true;
+    }
+
+    bool isRoot() const
+    {
+        if (parts.empty() && !root.empty() && !(root.size() == 2 && root[1] == ':')) {
+            return true;
+        }
+        return false;
+    }
+
+    string parentDirString() const
+    {
+        if (parts.empty()) {
+            return root;
+        }
+        vector<string> parentParts = parts;
+        parentParts.pop_back();
+        return rebuildPath(root, separator, parentParts);
+    }
+
+    string nameString() const
+    {
+        if (parts.empty()) {
+            return string();
+        }
+        return parts.back();
+    }
+
+    string baseNameString() const
+    {
+        const string n = nameString();
+        if (n.empty()) {
+            return string();
+        }
+        const vector<string> l = utils::split(n, ".");
+        if (l.empty()) {
+            return string();
+        }
+        if (!n.empty() && n[0] == '.') {
+            return string(1, '.') + l.front();
+        }
+        return l.front();
+    }
+
+    string suffixString() const
+    {
+        const vector<string> l = utils::split(nameString(), ".");
+        if (l.size() <= 1) {
+            return string();
+        }
+        return l.back();
+    }
+
+    string completeBaseNameString() const
+    {
+        const string n = nameString();
+        vector<string> l = utils::split(n, ".");
+        if (l.empty()) {
+            return string();
+        }
+        if (l.size() == 1) {
+            if (!n.empty() && n[0] == '.') {
+                return string(1, '.') + l.front();
+            }
+            return l.front();
+        }
+        l.pop_back();
+        return utils::join(l, ".");
+    }
+
+    string completeSuffixString() const
+    {
+        vector<string> l = utils::split(nameString(), ".");
+        if (l.size() <= 1) {
+            return string();
+        }
+        l.erase(l.begin());
+        return utils::join(l, ".");
+    }
+
+    string posixForm() const
+    {
+        if (root.empty() && parts.empty()) {
+            return raw;
+        }
+        return toSeparatorForm(root, parts, '/');
+    }
+
+    string nativeForm() const
+    {
+        if (root.empty() && parts.empty()) {
+            return raw;
+        }
+#ifdef NG_OS_WIN
+        return toSeparatorForm(root, parts, '\\');
+#else
+        return toSeparatorForm(root, parts, '/');
+#endif
+    }
+
+    string absoluteForm() const
+    {
+        if (isAbsolute()) {
+            return rebuildPath(root, separator, parts);
+        }
+#ifdef NG_OS_WIN
+        const string relative = nativeForm();
+        if (relative.empty()) {
+            return string();
+        }
+        char buf[MAX_PATH];
+        const DWORD n = GetFullPathNameA(relative.c_str(), MAX_PATH, buf, nullptr);
+        if (n == 0 || n >= MAX_PATH) {
+            return string();
+        }
+        return PathPrivate(string(buf), false).nativeForm();
+#else
+        const string cwd = PathFs::currentPath();
+        if (cwd.empty()) {
+            return string();
+        }
+        const string relative = nativeForm();
+        if (relative.empty() || relative == ".") {
+            return PathPrivate(cwd, false).nativeForm();
+        }
+        string joined = cwd;
+        if (!isSeparatorChar(joined.back())) {
+            joined += '/';
+        }
+        joined += relative;
+        return PathPrivate(joined, false).nativeForm();
+#endif
+    }
+
+    shared_ptr<PathPrivate> joined(const string &sub) const
+    {
+        if (!sub.empty() && isSeparatorChar(sub[0])) {
+            return make_shared<PathPrivate>(sub, false);
+        }
+        if (sub.size() >= 2
+            && ((sub[0] >= 'A' && sub[0] <= 'Z') || (sub[0] >= 'a' && sub[0] <= 'z'))
+            && sub[1] == ':') {
+            return make_shared<PathPrivate>(sub, false);
+        }
+        string joined = rebuildPath(root, separator, parts);
+        if (!joined.empty() && !isSeparatorChar(joined.back())
+            && !(joined.size() == 2 && joined[1] == ':')) {
+            joined += separator;
+        }
+        joined += sub;
+        return make_shared<PathPrivate>(joined, false);
+    }
+
+    shared_ptr<PathPrivate> joinedPosix(const string &sub) const
+    {
+        if (!sub.empty() && sub[0] == '/') {
+            return make_shared<PathPrivate>(sub, true);
+        }
+        string joined = rebuildPath(root, '/', parts);
+        if (!joined.empty() && joined.back() != '/') {
+            joined += '/';
+        }
+        joined += sub;
+        return make_shared<PathPrivate>(joined, true);
+    }
 };
 
 const char PosixPath::point = '.';
 const char *PosixPath::pointpoint = "..";
-const char PosixPath::seperator = '/';
+const char PosixPath::separator = '/';
 
 PosixPath::PosixPath()
     : d(nullptr)
 {
 }
 
-PosixPath::PosixPath(const string &path)
-    : d(make_shared<PosixPathPrivate>(path))
+PosixPath::PosixPath(shared_ptr<PathPrivate> priv)
+    : d(std::move(priv))
 {
+}
+
+PosixPath::PosixPath(const string &path)
+    : d(nullptr)
+{
+    if (looksLikeWindowsPath(path)) {
+        ngWarning() << "PosixPath rejected Windows-style path:" << path;
+#if defined(QTNG_STRICT_POSIX_PATH)
+        assert(false && "PosixPath only accepts POSIX paths");
+#endif
+        return;
+    }
+    d = make_shared<PathPrivate>(path, true);
 }
 
 PosixPath::PosixPath(const PosixPath &other) = default;
@@ -1414,7 +1581,7 @@ bool PosixPath::operator==(const PosixPath &other) const
     if (!d || !other.d) {
         return false;
     }
-    return d->path == other.d->path;
+    return d->raw == other.d->raw;
 }
 
 PosixPath PosixPath::operator/(const string &sub) const
@@ -1422,15 +1589,7 @@ PosixPath PosixPath::operator/(const string &sub) const
     if (isNull()) {
         return PosixPath();
     }
-    if (!sub.empty() && utils::startsWith(sub, string(1, seperator))) {
-        return PosixPath(sub);
-    }
-    string t = d->path;
-    if (!t.empty() && t.back() != seperator) {
-        t += seperator;
-    }
-    t += sub;
-    return PosixPath(t);
+    return PosixPath(d->joinedPosix(sub));
 }
 
 PosixPath PosixPath::operator|(const string &sub) const
@@ -1440,33 +1599,33 @@ PosixPath PosixPath::operator|(const string &sub) const
 
 bool PosixPath::isNull() const
 {
-    return !d || d->path.empty();
+    return !d || d->raw.empty();
 }
 
 bool PosixPath::isFile() const
 {
-    return !isNull() && PathFs::isRegularFile(d->path);
+    return !isNull() && PathFs::isRegularFile(d->raw);
 }
 
 bool PosixPath::isDir() const
 {
-    return !isNull() && PathFs::isDirectory(d->path);
+    return !isNull() && PathFs::isDirectory(d->raw);
 }
 
 bool PosixPath::isSymLink() const
 {
-    return !isNull() && PathFs::isSymlink(d->path);
+    return !isNull() && PathFs::isSymlink(d->raw);
 }
 
 bool PosixPath::isAbsolute() const
 {
-    return !isNull() && PathFs::isAbsolute(d->path);
+    return !isNull() && d->isAbsolute();
 }
 
 bool PosixPath::isExecutable() const
 {
 #ifdef NG_OS_UNIX
-    return !isNull() && ::access(d->path.c_str(), X_OK) == 0;
+    return !isNull() && ::access(d->raw.c_str(), X_OK) == 0;
 #else
     return false;
 #endif
@@ -1475,7 +1634,7 @@ bool PosixPath::isExecutable() const
 bool PosixPath::isReadable() const
 {
 #ifdef NG_OS_UNIX
-    return !isNull() && ::access(d->path.c_str(), R_OK) == 0;
+    return !isNull() && ::access(d->raw.c_str(), R_OK) == 0;
 #else
     return !isNull() && isFile();
 #endif
@@ -1488,13 +1647,13 @@ bool PosixPath::isRelative() const
 
 bool PosixPath::isRoot() const
 {
-    return !isNull() && !d->path.empty() && d->path[0] == PosixPath::seperator && d->parts.empty();
+    return !isNull() && d->isRoot();
 }
 
 bool PosixPath::isWritable() const
 {
 #ifdef NG_OS_UNIX
-    return !isNull() && ::access(d->path.c_str(), W_OK) == 0;
+    return !isNull() && ::access(d->raw.c_str(), W_OK) == 0;
 #else
     return false;
 #endif
@@ -1502,7 +1661,7 @@ bool PosixPath::isWritable() const
 
 bool PosixPath::exists() const
 {
-    return !isNull() && PathFs::exists(d->path);
+    return !isNull() && PathFs::exists(d->raw);
 }
 
 int64_t PosixPath::size() const
@@ -1510,36 +1669,18 @@ int64_t PosixPath::size() const
     if (isNull()) {
         return 0;
     }
-    // qtnetworkng returns 0 for a non-existent path (QFileInfo default).
-    const int64_t s = PathFs::fileSize(d->path);
+    const int64_t s = PathFs::fileSize(d->raw);
     return s < 0 ? 0 : s;
 }
 
 string PosixPath::path() const
 {
-    return d ? d->path : string();
+    return d ? d->raw : string();
 }
 
 string PosixPath::parentDir() const
 {
-    if (isNull()) {
-        return string();
-    }
-    vector<string> parts = d->parts;
-    if (!parts.empty()) {
-        parts.pop_back();
-    }
-    string parent;
-    for (size_t i = 0; i < parts.size(); ++i) {
-        if (i > 0) {
-            parent += PosixPath::seperator;
-        }
-        parent += parts[i];
-    }
-    if (!d->path.empty() && d->path[0] == PosixPath::seperator) {
-        parent.insert(parent.begin(), PosixPath::seperator);
-    }
-    return parent;
+    return isNull() ? string() : d->parentDirString();
 }
 
 PosixPath PosixPath::parentPath() const
@@ -1547,76 +1688,32 @@ PosixPath PosixPath::parentPath() const
     if (isNull()) {
         return PosixPath();
     }
-    return PosixPath(parentDir());
+    return PosixPath(d->parentDirString());
 }
 
 string PosixPath::name() const
 {
-    if (isNull() || d->parts.empty()) {
-        return string();
-    }
-    return d->parts.back();
+    return isNull() ? string() : d->nameString();
 }
 
 string PosixPath::baseName() const
 {
-    if (isNull()) {
-        return string();
-    }
-    const string n = name();
-    const vector<string> l = utils::split(n, ".");
-    if (l.empty()) {
-        return string();
-    }
-    if (!n.empty() && n[0] == PosixPath::point) {
-        return string(1, PosixPath::point) + l.front();
-    }
-    return l.front();
+    return isNull() ? string() : d->baseNameString();
 }
 
 string PosixPath::suffix() const
 {
-    if (isNull()) {
-        return string();
-    }
-    const vector<string> l = utils::split(name(), ".");
-    if (l.size() <= 1) {
-        return string();
-    }
-    return l.back();
+    return isNull() ? string() : d->suffixString();
 }
 
 string PosixPath::completeBaseName() const
 {
-    if (isNull()) {
-        return string();
-    }
-    const string n = name();
-    vector<string> l = utils::split(n, ".");
-    if (l.empty()) {
-        return string();
-    }
-    if (l.size() == 1) {
-        if (!n.empty() && n[0] == PosixPath::point) {
-            return string(1, PosixPath::point) + l.front();
-        }
-        return l.front();
-    }
-    l.pop_back();
-    return utils::join(l, ".");
+    return isNull() ? string() : d->completeBaseNameString();
 }
 
 string PosixPath::completeSuffix() const
 {
-    if (isNull()) {
-        return string();
-    }
-    vector<string> l = utils::split(name(), ".");
-    if (l.size() <= 1) {
-        return string();
-    }
-    l.erase(l.begin());
-    return utils::join(l, ".");
+    return isNull() ? string() : d->completeSuffixString();
 }
 
 string PosixPath::toAbsolute() const
@@ -1624,7 +1721,14 @@ string PosixPath::toAbsolute() const
     if (isNull()) {
         return string();
     }
-    return PathFs::absolute(d->path);
+    if (d->isAbsolute()) {
+        return d->raw;
+    }
+#ifdef NG_OS_UNIX
+    return d->absoluteForm();
+#else
+    return string();
+#endif
 }
 
 string PosixPath::relativePath(const string &other) const
@@ -1637,18 +1741,18 @@ string PosixPath::relativePath(const PosixPath &other) const
     if (isNull() || other.isNull()) {
         return string();
     }
-    // qtnetworkng semantics: the result is "other relative to this"
-    // (QDir::relativeFilePath), i.e. "other" is the path, "this" is the base.
-    return PathFs::relative(other.d->path, d->path);
+    if (d->root != other.d->root) {
+        return string();
+    }
+    return relativeFromComponents(other.d->parts, d->parts);
 }
 
 bool PosixPath::isChildOf(const PosixPath &other) const
 {
-    if (isNull()) {
+    if (isNull() || other.isNull()) {
         return false;
     }
-    // qtnetworkng semantics: a path is a child of itself, and of a null path.
-    return !utils::startsWith(other.relativePath(*this), PosixPath::pointpoint);
+    return isProperChildRelative(other.relativePath(*this));
 }
 
 bool PosixPath::hasChildOf(const PosixPath &other) const
@@ -1661,7 +1765,7 @@ int64_t PosixPath::createdMsecsSinceEpoch() const
     if (isNull() || !exists()) {
         return -1;
     }
-    return PathFs::lastWriteTimeMsecs(d->path);
+    return PathFs::lastWriteTimeMsecs(d->raw);
 }
 
 int64_t PosixPath::lastModifiedMsecsSinceEpoch() const
@@ -1676,11 +1780,10 @@ int64_t PosixPath::lastReadMsecsSinceEpoch() const
 
 vector<string> PosixPath::listdir() const
 {
-    vector<string> result;
     if (isNull() || !isDir()) {
-        return result;
+        return vector<string>();
     }
-    return PathFs::listDirectory(d->path);
+    return PathFs::listDirectory(d->raw);
 }
 
 vector<PosixPath> PosixPath::children() const
@@ -1701,19 +1804,16 @@ bool PosixPath::mkdir(bool createParents)
         return true;
     }
     if (exists()) {
-        // the path exists but is not a directory (e.g. a regular file).
         return false;
     }
     if (createParents) {
-        return PathFs::createDirectories(d->path);
+        return PathFs::createDirectories(d->raw);
     }
-    return PathFs::createDirectory(d->path);
+    return PathFs::createDirectory(d->raw);
 }
 
 bool PosixPath::touch()
 {
-    // qtnetworkng does not implement touch(): it always returns false and
-    // never creates the file.
     return false;
 }
 
@@ -1722,7 +1822,7 @@ shared_ptr<FileLike> PosixPath::open(const string &mode) const
     if (isNull()) {
         return shared_ptr<FileLike>();
     }
-    return FileLike::open(d->path, mode);
+    return FileLike::open(d->raw, mode);
 }
 
 string PosixPath::readall(bool *ok) const
@@ -1739,18 +1839,347 @@ string PosixPath::readall(bool *ok) const
 
 PosixPath PosixPath::cwd()
 {
+#ifdef NG_OS_UNIX
     const string p = PathFs::currentPath();
-    return p.empty() ? PosixPath() : PosixPath(p);
+    if (p.empty()) {
+        return PosixPath();
+    }
+    return PosixPath(p);
+#else
+    return PosixPath();
+#endif
+}
+
+const char Path::point = '.';
+const char *Path::pointpoint = "..";
+
+Path::Path()
+    : d(nullptr)
+{
+}
+
+Path::Path(shared_ptr<PathPrivate> priv)
+    : d(std::move(priv))
+{
+}
+
+Path::Path(const string &path)
+    : d(make_shared<PathPrivate>(path, false))
+{
+}
+
+Path::Path(const Path &other) = default;
+
+Path::Path(Path &&other) noexcept
+    : d(std::move(other.d))
+{
+}
+
+Path::~Path() = default;
+
+Path &Path::operator=(const Path &other) = default;
+
+Path &Path::operator=(Path &&other) noexcept
+{
+    d = std::move(other.d);
+    return *this;
+}
+
+bool Path::operator==(const Path &other) const
+{
+    if (!d && !other.d) {
+        return true;
+    }
+    if (!d || !other.d) {
+        return false;
+    }
+    return d->raw == other.d->raw;
+}
+
+Path Path::operator/(const string &sub) const
+{
+    if (isNull()) {
+        return Path();
+    }
+    return Path(d->joined(sub));
+}
+
+Path Path::operator|(const string &sub) const
+{
+    return *this / sub;
+}
+
+bool Path::isNull() const
+{
+    return !d || d->raw.empty();
+}
+
+bool Path::isFile() const
+{
+    return !isNull() && PathFs::isRegularFile(d->nativeForm());
+}
+
+bool Path::isDir() const
+{
+    return !isNull() && PathFs::isDirectory(d->nativeForm());
+}
+
+bool Path::isSymLink() const
+{
+    return !isNull() && PathFs::isSymlink(d->nativeForm());
+}
+
+bool Path::isAbsolute() const
+{
+    return !isNull() && d->isAbsolute();
+}
+
+bool Path::isExecutable() const
+{
+#ifdef NG_OS_UNIX
+    return !isNull() && ::access(d->nativeForm().c_str(), X_OK) == 0;
+#else
+    return false;
+#endif
+}
+
+bool Path::isReadable() const
+{
+#ifdef NG_OS_UNIX
+    return !isNull() && ::access(d->nativeForm().c_str(), R_OK) == 0;
+#else
+    return !isNull() && isFile();
+#endif
+}
+
+bool Path::isRelative() const
+{
+    return !isNull() && !isAbsolute();
+}
+
+bool Path::isRoot() const
+{
+    return !isNull() && d->isRoot();
+}
+
+bool Path::isWritable() const
+{
+#ifdef NG_OS_UNIX
+    return !isNull() && ::access(d->nativeForm().c_str(), W_OK) == 0;
+#else
+    return false;
+#endif
+}
+
+bool Path::exists() const
+{
+    return !isNull() && PathFs::exists(d->nativeForm());
+}
+
+int64_t Path::size() const
+{
+    if (isNull()) {
+        return 0;
+    }
+    const int64_t s = PathFs::fileSize(d->nativeForm());
+    return s < 0 ? 0 : s;
+}
+
+string Path::path() const
+{
+    return d ? d->raw : string();
+}
+
+string Path::posixPath() const
+{
+    return isNull() ? string() : d->posixForm();
+}
+
+string Path::nativePath() const
+{
+    return isNull() ? string() : d->nativeForm();
+}
+
+char Path::separator() const
+{
+    if (isNull()) {
+        return defaultPlatformSeparator();
+    }
+    return d->separator;
+}
+
+string Path::rootName() const
+{
+    return isNull() ? string() : d->root;
+}
+
+string Path::parentDir() const
+{
+    return isNull() ? string() : d->parentDirString();
+}
+
+Path Path::parentPath() const
+{
+    if (isNull()) {
+        return Path();
+    }
+    return Path(d->parentDirString());
+}
+
+string Path::name() const
+{
+    return isNull() ? string() : d->nameString();
+}
+
+string Path::baseName() const
+{
+    return isNull() ? string() : d->baseNameString();
+}
+
+string Path::suffix() const
+{
+    return isNull() ? string() : d->suffixString();
+}
+
+string Path::completeBaseName() const
+{
+    return isNull() ? string() : d->completeBaseNameString();
+}
+
+string Path::completeSuffix() const
+{
+    return isNull() ? string() : d->completeSuffixString();
+}
+
+string Path::toAbsolute() const
+{
+    if (isNull()) {
+        return string();
+    }
+    return d->absoluteForm();
+}
+
+string Path::relativePath(const string &other) const
+{
+    return relativePath(Path(other));
+}
+
+string Path::relativePath(const Path &other) const
+{
+    if (isNull() || other.isNull()) {
+        return string();
+    }
+    if (d->root != other.d->root) {
+        return string();
+    }
+    return relativeFromComponents(other.d->parts, d->parts);
+}
+
+bool Path::isChildOf(const Path &other) const
+{
+    if (isNull() || other.isNull()) {
+        return false;
+    }
+    return isProperChildRelative(other.relativePath(*this));
+}
+
+bool Path::hasChildOf(const Path &other) const
+{
+    return other.isChildOf(*this);
+}
+
+int64_t Path::createdMsecsSinceEpoch() const
+{
+    if (isNull() || !exists()) {
+        return -1;
+    }
+    return PathFs::lastWriteTimeMsecs(d->nativeForm());
+}
+
+int64_t Path::lastModifiedMsecsSinceEpoch() const
+{
+    return createdMsecsSinceEpoch();
+}
+
+int64_t Path::lastReadMsecsSinceEpoch() const
+{
+    return createdMsecsSinceEpoch();
+}
+
+vector<string> Path::listdir() const
+{
+    if (isNull() || !isDir()) {
+        return vector<string>();
+    }
+    return PathFs::listDirectory(d->nativeForm());
+}
+
+vector<Path> Path::children() const
+{
+    vector<Path> result;
+    for (const string &name : listdir()) {
+        result.push_back(*this / name);
+    }
+    return result;
+}
+
+bool Path::mkdir(bool createParents)
+{
+    if (isNull()) {
+        return false;
+    }
+    if (isDir()) {
+        return true;
+    }
+    if (exists()) {
+        return false;
+    }
+    const string native = d->nativeForm();
+    if (createParents) {
+        return PathFs::createDirectories(native);
+    }
+    return PathFs::createDirectory(native);
+}
+
+bool Path::touch()
+{
+    return false;
+}
+
+shared_ptr<FileLike> Path::open(const string &mode) const
+{
+    if (isNull()) {
+        return shared_ptr<FileLike>();
+    }
+    return FileLike::open(d->nativeForm(), mode);
+}
+
+string Path::readall(bool *ok) const
+{
+    shared_ptr<FileLike> f = open("r");
+    if (!f) {
+        if (ok) {
+            *ok = false;
+        }
+        return string();
+    }
+    return f->readall(ok);
+}
+
+Path Path::cwd()
+{
+    const string p = PathFs::currentPath();
+    if (p.empty()) {
+        return Path();
+    }
+    return Path(p);
 }
 
 namespace {
 
-// Normalize a sub path the way qtnetworkng does: drop empty segments, drop
-// "." segments and pop the previous segment for "..", so the result can never
-// escape the virtual root of safeJoinPath().
 string makeSafePath(const string &subPath)
 {
-    const vector<string> parts = splitPathSkipEmpty(subPath);
+    const vector<string> parts = splitPathSkipEmpty(subPath, '/');
     vector<string> result;
     for (const string &part : parts) {
         if (part == ".") {
@@ -1772,10 +2201,10 @@ pair<string, string> safeJoinPath(const string &parentDir, const string &subPath
 {
     const string safeSubPath = makeSafePath(subPath);
     string joined = parentDir;
-    if (!joined.empty() && joined.back() == PosixPath::seperator) {
+    if (!joined.empty() && joined.back() == PosixPath::separator) {
         joined += safeSubPath;
     } else {
-        joined += PosixPath::seperator + safeSubPath;
+        joined += PosixPath::separator + safeSubPath;
     }
     return make_pair(joined, safeSubPath);
 }

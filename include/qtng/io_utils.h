@@ -92,7 +92,8 @@ private:
     const std::shared_ptr<PipePrivate> d;
 };
 
-class PosixPathPrivate;
+class PathPrivate;
+class Path;
 class PosixPath
 {
 public:
@@ -152,9 +153,79 @@ public:
     static PosixPath cwd();
     static const char point;
     static const char *pointpoint;
-    static const char seperator;
+    static const char separator;
 private:
-    std::shared_ptr<PosixPathPrivate> d;
+    friend class Path;
+    explicit PosixPath(std::shared_ptr<PathPrivate> d);
+    std::shared_ptr<PathPrivate> d;
+};
+
+class Path
+{
+public:
+    Path();
+    Path(const std::string &path);
+    Path(const Path &other);
+    Path(Path &&other) noexcept;
+    ~Path();
+    Path &operator=(const Path &other);
+    Path &operator=(Path &&other) noexcept;
+    bool operator==(const Path &other) const;
+    inline bool operator!=(const Path &other) const { return !(*this == other); }
+public:
+    Path operator/(const std::string &path) const;
+    Path operator|(const std::string &path) const;
+public:
+    bool isNull() const;
+
+    bool isFile() const;
+    bool isDir() const;
+    bool isSymLink() const;
+    bool isAbsolute() const;
+    bool isExecutable() const;
+    bool isReadable() const;
+    bool isRelative() const;
+    bool isRoot() const;
+    bool isWritable() const;
+    bool exists() const;
+    std::int64_t size() const;
+
+    std::string path() const;
+    std::string posixPath() const;
+    std::string nativePath() const;
+    char separator() const;
+    std::string rootName() const;
+    std::string parentDir() const;
+    Path parentPath() const;
+    std::string name() const;
+    std::string baseName() const;
+    std::string suffix() const;
+    std::string completeBaseName() const;
+    std::string completeSuffix() const;
+    std::string toAbsolute() const;
+    std::string relativePath(const std::string &other) const;
+    std::string relativePath(const Path &other) const;
+    bool isChildOf(const Path &other) const;
+    bool hasChildOf(const Path &other) const;
+
+    std::int64_t createdMsecsSinceEpoch() const;
+    std::int64_t lastModifiedMsecsSinceEpoch() const;
+    std::int64_t lastReadMsecsSinceEpoch() const;
+
+    std::vector<std::string> listdir() const;
+    std::vector<Path> children() const;
+
+    bool mkdir(bool createParents = false);
+    bool touch();
+    std::shared_ptr<FileLike> open(const std::string &mode = std::string()) const;
+    std::string readall(bool *ok) const;
+
+    static Path cwd();
+    static const char point;
+    static const char *pointpoint;
+private:
+    explicit Path(std::shared_ptr<PathPrivate> d);
+    std::shared_ptr<PathPrivate> d;
 };
 
 std::pair<std::string, std::string> safeJoinPath(const std::string &parentDir, const std::string &subPath);

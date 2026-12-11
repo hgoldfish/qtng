@@ -1982,7 +1982,7 @@ KCP 协议的服务器实现。
 .. method:: static HttpResponse plain(const std::string &text, HttpStatus status = OK)
 .. method:: static HttpResponse redirect(const std::string &location, HttpStatus status = MovedPermanently)
 .. method:: static HttpResponse status(HttpStatus status)
-.. method:: static HttpResponse file(const PosixPath &path)
+.. method:: static HttpResponse file(const Path &path)
 
     服务端 handler 使用的响应工厂。``json()`` 与 ``plain()`` 会设置对应的
     ``Content-Type`` 与 ``Content-Length`` 头，``redirect()`` 设置 ``Location``
@@ -2376,19 +2376,19 @@ KCP 协议的服务器实现。
 +++++++++++++++++++++++++++++++
 继承 ``BaseHttpRequestHandler``，处理静态资源请求，支持文件传输、目录列表、自动索引文件检测等功能,内置路径遍历防护、MIME类型自动识别、XSS防护
 
-.. method:: std::shared_ptr<FileLike> serveStaticFiles(const PosixPath &dir, const std::string &subPath)
+.. method:: std::shared_ptr<FileLike> serveStaticFiles(const Path &dir, const std::string &subPath)
 
     根据给定的目录和子路径，返回对应的文件内容或目录列表。 
 
-.. method:: std::shared_ptr<FileLike> listDirectory(const PosixPath &dir, const std::string &displayDir)
+.. method:: std::shared_ptr<FileLike> listDirectory(const Path &dir, const std::string &displayDir)
 
     生成目录列表的HTML页面。遍历目录中的文件和子目录，生成带有链接的HTML列表。
 
-.. method:: PosixPath getIndexFile(const PosixPath &dir)
+.. method:: Path getIndexFile(const Path &dir)
 
     检查目录中是否存在`index.html`或`index.htm`，如果存在则返回该文件的信息，否则返回空,这决定了当访问目录时是否显示默认索引文件。
 
-.. method:: virtual bool loadMissingFile(const PosixPath &fileInfo);
+.. method:: virtual bool loadMissingFile(const Path &fileInfo);
 
     默认返回false，子类可以重写这个方法，尝试生成或获取缺失的文件。
 
@@ -2396,7 +2396,7 @@ KCP 协议的服务器实现。
 +++++++++++++++++++++++++++++++
 继承 ``StaticHttpRequestHandler``，预配置的静态文件服务器，提供开箱即用的基本 HTTP 文件服务功能。
 
-.. method:: void setRootDir(const PosixPath &rootDir)
+.. method:: void setRootDir(const Path &rootDir)
 
     设置允许修改的目录,应确保运行进程对目标目录有读取权限,建议在服务器启动前设置，避免运行时修改导致竞态条件
 
@@ -3680,7 +3680,12 @@ OpenSSL 和 LibreSSL 会在首次使用时自行初始化，并在整个进程�
 
 7.1.5 PosixPath
 ++++++++++++++++
-POSIX 路径处理类，用于跨平台规范化与操作文件路径。
+POSIX 路径类，仅接受 unix 风格路径（``/`` 分隔）。构造时若传入 Windows
+路径（含 ``\``、盘符 ``C:``、或 ``//`` / ``\\\\`` UNC 前缀），会打警告并把对象置为
+null；定义了 ``QTNG_STRICT_POSIX_PATH`` 时还会 ``assert``。静态成员
+``separator`` 恒为 ``'/'``。``cwd()`` 在 Windows 上返回 null；``toAbsolute()``
+对已是绝对的路径做纯字符串规范化，相对路径在非 POSIX 平台上返回空串。路径语法
+算法不依赖 ``std::filesystem``，因此也可用来表示 URL 路径。
 
 .. method:: PosixPath operator/(const std::string &path)
 
@@ -3688,7 +3693,7 @@ POSIX 路径处理类，用于跨平台规范化与操作文件路径。
 
 .. method:: PosixPath operator|(const std::string &path)
 
-    自动过滤 .. 和 .，生成 规范化路径。
+    与 ``operator/`` 相同：直接拼接，不折叠 ``.`` / ``..``。
 
 .. method:: bool isNull()
 
@@ -3829,9 +3834,46 @@ POSIX 路径处理类，用于跨平台规范化与操作文件路径。
 
 .. method:: static PosixPath cwd()
 
-    获取当前工作目录的 PosixPath 路径
+    获取当前工作目录。Windows 上返回 null。
 
-7.1.6 其他函数
+.. method:: static const char separator
+
+    路径分隔符，恒为 ``'/'``。
+
+7.1.6 Path
++++++++++++
+跨平台路径类。构造时拆出 root（``""`` / ``"/"`` / ``"C:"`` / ``"C:/"`` /
+``"//server/share"`` / ``"\\\\?\\C:\\"`` 等）并判定分隔符，组件运算与
+``PosixPath`` 共用同一套私有表示。API 与 ``PosixPath`` 对齐，额外提供：
+
+.. method:: std::string posixPath() const
+
+    强制以 ``/`` 重组路径，供 ``safeJoinPath`` 与 URL 拼接使用。
+
+.. method:: std::string nativePath() const
+
+    按平台分隔符重组（Windows 为 ``\``，其他为 ``/``）。文件系统操作一律走此形式。
+
+.. method:: char separator() const
+
+    返回**本实例**解析时认定的分隔符（不是编译期常量）：``C:\\Users\\foo``
+    为 ``'\\'``，``C:/Users/foo`` 与 ``/a/b`` 为 ``'/'``；root 内混用时取 root
+    出现的第一个；无分隔符（``""`` / ``"C:"``）时回退 ``'/'``。
+
+.. method:: std::string rootName() const
+
+    返回 root 字段。
+
+.. method:: static Path cwd()
+
+    当前工作目录；Windows 上返回原生形式的路径。
+
+构造时会折叠 ``.`` / ``..``（因此 ``Path("a/../b")`` 存成 ``"b"``）。
+``\\?\`` verbatim 前缀下 ``..`` 不折叠。不要用 ``operator/`` 拼接不可信段——
+可能爬出基目录；请用 ``safeJoinPath``。``httpd`` / ``HttpResponse::file`` /
+``HttpDiskCacheManager`` 使用 ``Path`` 以便在 Windows 上工作。
+
+7.1.7 其他函数
 +++++++++++++++
 .. method:: std::pair<std::string, std::string> safeJoinPath(const std::string &parentDir, const std::string &subPath)
 

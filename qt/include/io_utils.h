@@ -4,6 +4,8 @@
 #include <QtCore/qsharedpointer.h>
 #include <QtCore/qfileinfo.h>
 #include <QtCore/qfile.h>
+#include <QtCore/qdir.h>
+#include <QtCore/qurl.h>
 #include "config.h"
 
 QTNETWORKNG_NAMESPACE_BEGIN
@@ -166,13 +168,21 @@ public:
     static PosixPath cwd();
     static QChar point;
     static QString pointpoint;
-    static QChar seperator;
+    static QChar separator;
 private:
     QSharedDataPointer<PosixPathPrivate> d;
 };
 
 QDebug &operator<<(QDebug &, const PosixPath &);
 uint qHash(const PosixPath &path, uint seed = 0);
+
+inline QString displayPath(const QUrl &url)
+{
+    if (url.isLocalFile()) {
+        return QDir::toNativeSeparators(url.toLocalFile());
+    }
+    return url.toDisplayString(QUrl::PreferLocalFile);
+}
 
 // join the subPath with parentDir as its virtual root. return the final path and the normalized path
 QPair<QString, QString> safeJoinPath(const QString &parentDir, const QString &subPath);

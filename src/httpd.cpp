@@ -648,11 +648,11 @@ void BaseHttpRequestHandler::logError(HttpStatus status, const string &shortMess
     printf("%s\n", msg.c_str());
 }
 
-shared_ptr<FileLike> StaticHttpRequestHandler::serveStaticFiles(const PosixPath &dir, const string &subPath)
+shared_ptr<FileLike> StaticHttpRequestHandler::serveStaticFiles(const Path &dir, const string &subPath)
 {
     utils::Url url(subPath);
-    const pair<string, string> joined = safeJoinPath(dir.path(), url.path());
-    PosixPath fileInfo(joined.first);
+    const pair<string, string> joined = safeJoinPath(dir.posixPath(), url.path());
+    Path fileInfo(joined.first);
 #ifdef DEBUG_HTTP_PROTOCOL
     ngDebug() << "serve path" << subPath << "from" << fileInfo.path();
 #endif
@@ -670,8 +670,8 @@ shared_ptr<FileLike> StaticHttpRequestHandler::serveStaticFiles(const PosixPath 
             endHeader();
             return shared_ptr<FileLike>();
         } else {
-            PosixPath indexDir(fileInfo.path());
-            const PosixPath &t = getIndexFile(indexDir);
+            Path indexDir(fileInfo.path());
+            const Path &t = getIndexFile(indexDir);
             if (t.isFile()) {
                 fileInfo = t;
             } else if (enableDirectoryListing) {
@@ -704,7 +704,7 @@ shared_ptr<FileLike> StaticHttpRequestHandler::serveStaticFiles(const PosixPath 
         contentType = "application/octet-stream";
     }
 #endif
-    shared_ptr<FileLike> f = FileLike::open(fileInfo.path());
+    shared_ptr<FileLike> f = FileLike::open(fileInfo.nativePath());
     if (!f) {
         sendError(HttpStatus::NotFound, "File not found");
         return shared_ptr<FileLike>();
@@ -720,9 +720,9 @@ shared_ptr<FileLike> StaticHttpRequestHandler::serveStaticFiles(const PosixPath 
     return f;
 }
 
-shared_ptr<FileLike> StaticHttpRequestHandler::listDirectory(const PosixPath &dir, const string &displayDir)
+shared_ptr<FileLike> StaticHttpRequestHandler::listDirectory(const Path &dir, const string &displayDir)
 {
-    const vector<PosixPath> list = dir.children();
+    const vector<Path> list = dir.children();
     const string &title = "Directory listing for " + displayDir;
     vector<string> html;
     html.push_back("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">");
@@ -731,7 +731,7 @@ shared_ptr<FileLike> StaticHttpRequestHandler::listDirectory(const PosixPath &di
     html.push_back(utils::formatMessage("<title>%1</title>\n</head>", {title}));
     html.push_back(utils::formatMessage("<body>\n<h1>%1</h1>", {title}));
     html.push_back("<hr>\n<ul>");
-    for (const PosixPath &entry : list) {
+    for (const Path &entry : list) {
         string name = entry.name();
         string link = entry.name();
         if (entry.isDir()) {
@@ -756,22 +756,22 @@ shared_ptr<FileLike> StaticHttpRequestHandler::listDirectory(const PosixPath &di
     return FileLike::bytes(data);
 }
 
-bool StaticHttpRequestHandler::loadMissingFile(const PosixPath &)
+bool StaticHttpRequestHandler::loadMissingFile(const Path &)
 {
     return false;
 }
 
-PosixPath StaticHttpRequestHandler::getIndexFile(const PosixPath &dir)
+Path StaticHttpRequestHandler::getIndexFile(const Path &dir)
 {
-    PosixPath indexHtml = dir / "index.html";
+    Path indexHtml = dir / "index.html";
     if (indexHtml.exists()) {
         return indexHtml;
     }
-    PosixPath indexHtm = dir / "index.htm";
+    Path indexHtm = dir / "index.htm";
     if (indexHtm.exists()) {
         return indexHtm;
     }
-    return PosixPath();
+    return Path();
 }
 
 void SimpleHttpRequestHandler::doGET()

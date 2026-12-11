@@ -86,10 +86,10 @@ public:
     {
     }
 protected:
-    virtual std::shared_ptr<FileLike> serveStaticFiles(const PosixPath &dir, const std::string &subPath);
-    virtual std::shared_ptr<FileLike> listDirectory(const PosixPath &dir, const std::string &displayDir);
-    virtual bool loadMissingFile(const PosixPath &fileInfo);
-    virtual PosixPath getIndexFile(const PosixPath &dir);
+    virtual std::shared_ptr<FileLike> serveStaticFiles(const Path &dir, const std::string &subPath);
+    virtual std::shared_ptr<FileLike> listDirectory(const Path &dir, const std::string &displayDir);
+    virtual bool loadMissingFile(const Path &fileInfo);
+    virtual Path getIndexFile(const Path &dir);
 protected:
     bool enableDirectoryListing;
 };
@@ -99,16 +99,16 @@ class SimpleHttpRequestHandler : public StaticHttpRequestHandler
 public:
     SimpleHttpRequestHandler()
         : StaticHttpRequestHandler()
-        , rootDir(PosixPath::cwd())
+        , rootDir(Path::cwd())
     {
     }
 public:
-    void setRootDir(const PosixPath &rootDir) { this->rootDir = rootDir; }
+    void setRootDir(const Path &rootDir) { this->rootDir = rootDir; }
 protected:
     virtual void doGET() override;
     virtual void doHEAD() override;
 protected:
-    PosixPath rootDir;
+    Path rootDir;
 };
 
 class BaseHttpProxyRequestHandler : public BaseHttpRequestHandler

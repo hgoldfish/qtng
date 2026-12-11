@@ -786,12 +786,12 @@ HttpResponse HttpResponse::status(HttpStatus status)
     return response;
 }
 
-HttpResponse HttpResponse::file(const PosixPath &path)
+HttpResponse HttpResponse::file(const Path &path)
 {
     if (!path.isFile()) {
         return status(NotFound);
     }
-    shared_ptr<FileLike> f = FileLike::open(path.path());
+    shared_ptr<FileLike> f = FileLike::open(path.nativePath());
     if (!f) {
         return status(NotFound);
     }
@@ -2475,7 +2475,7 @@ bool HttpDiskCacheManager::store(const string &url, const string &data)
 {
     const string &filename = utils::bytesToHex(MessageDigest::hash(url, MessageDigest::Sha256));
     const string &fullpath = (cacheDir / filename).path();
-    shared_ptr<FileLike> f = PosixPath(fullpath).open("w");
+    shared_ptr<FileLike> f = Path(fullpath).open("w");
     if (!f) {
         return false;
     }
@@ -2490,7 +2490,7 @@ string HttpDiskCacheManager::load(const string &url)
 {
     const string &filename = utils::bytesToHex(MessageDigest::hash(url, MessageDigest::Sha256));
     const string &fullpath = (cacheDir / filename).path();
-    shared_ptr<FileLike> f = PosixPath(fullpath).open("r");
+    shared_ptr<FileLike> f = Path(fullpath).open("r");
     if (!f) {
         return string();
     }

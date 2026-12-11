@@ -1096,7 +1096,7 @@ PosixPath PosixPath::cwd()
 
 QChar PosixPath::point = QChar::fromLatin1(QTNG_NAMESPACE::PosixPath::point);
 QString PosixPath::pointpoint = QString::fromLatin1(QTNG_NAMESPACE::PosixPath::pointpoint);
-QChar PosixPath::seperator = QChar::fromLatin1(QTNG_NAMESPACE::PosixPath::seperator);
+QChar PosixPath::separator = QChar::fromLatin1(QTNG_NAMESPACE::PosixPath::separator);
 
 QDebug &operator<<(QDebug &debug, const PosixPath &path)
 {

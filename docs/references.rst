@@ -2278,7 +2278,7 @@ There is a special function ``HttpRequest::setStreamResponse()`` which indicate 
 .. method:: static HttpResponse plain(const std::string &text, HttpStatus status = OK)
 .. method:: static HttpResponse redirect(const std::string &location, HttpStatus status = MovedPermanently)
 .. method:: static HttpResponse status(HttpStatus status)
-.. method:: static HttpResponse file(const PosixPath &path)
+.. method:: static HttpResponse file(const Path &path)
 
     Response factories for server handlers. ``json()`` and ``plain()`` set the
     matching ``Content-Type`` and ``Content-Length``; ``redirect()`` sets
@@ -2686,19 +2686,19 @@ Base class for handling HTTP requests, providing core functionality for HTTP pro
 ++++++++++++++++++++++++++++++
 Inherits ``BaseHttpRequestHandler``. Handles static resource requests with file transfer, directory listing, auto-index file detection. Includes path traversal protection, automatic MIME type detection, and XSS protection.
 
-.. method:: std::shared_ptr<FileLike> serveStaticFiles(const PosixPath &dir, const std::string &subPath)
+.. method:: std::shared_ptr<FileLike> serveStaticFiles(const Path &dir, const std::string &subPath)
 
     Returns file content or directory listing based on given directory and subpath.
 
-.. method:: std::shared_ptr<FileLike> listDirectory(const PosixPath &dir, const std::string &displayDir)
+.. method:: std::shared_ptr<FileLike> listDirectory(const Path &dir, const std::string &displayDir)
 
     Generates HTML directory listing page with clickable links for files/subdirectories.
 
-.. method:: PosixPath getIndexFile(const PosixPath &dir)
+.. method:: Path getIndexFile(const Path &dir)
 
     Checks for index.html/index.htm in directory. Returns file info if exists, otherwise empty. Determines whether to display default index file when accessing directories.
 
-.. method:: virtual bool loadMissingFile(const PosixPath &fileInfo);
+.. method:: virtual bool loadMissingFile(const Path &fileInfo);
 
     Returns false by default. Subclasses can override to generate/retrieve missing files.
 
@@ -2706,7 +2706,7 @@ Inherits ``BaseHttpRequestHandler``. Handles static resource requests with file 
 +++++++++++++++++++++++++++++++
 Inherits ``StaticHttpRequestHandler``. Preconfigured static file server with out-of-the-box basic HTTP file serving.
 
-.. method:: void setRootDir(const PosixPath &rootDir)
+.. method:: void setRootDir(const Path &rootDir)
 
     Sets accessible root directory. Ensure process has read permissions. Recommended to set before server startup to avoid race conditions.
 
@@ -4045,7 +4045,13 @@ Zstandard adapter that wraps a ``FileLike`` backend with transparent zstd compre
 7.1.5 PosixPath
 +++++++++++++++++
 
-POSIX-compliant path handling for cross-platform file operations.
+POSIX path class. Accepts only unix-style paths (``/`` separators). Feeding a
+Windows path (``\``, a drive letter ``C:``, or a ``//`` / ``\\\\`` UNC prefix)
+logs a warning and nulls the object; with ``QTNG_STRICT_POSIX_PATH`` it also
+``assert``\ s. The static ``separator`` is always ``'/'``. ``cwd()`` returns
+null on Windows; ``toAbsolute()`` normalizes absolute paths as pure strings and
+returns empty for relative paths on non-POSIX platforms. Path syntax does not
+use ``std::filesystem``, so the type can also represent URL paths.
 
 .. method:: PosixPath operator/(const std::string &path)
 
@@ -4053,7 +4059,7 @@ POSIX-compliant path handling for cross-platform file operations.
 
 .. method:: PosixPath operator|(const std::string &path)
 
-    Auto-normalize path (filter ../.).
+    Same as ``operator/``: concatenates without folding ``.`` / ``..``.
 
 .. method:: bool isNull()
 
@@ -4193,9 +4199,52 @@ POSIX-compliant path handling for cross-platform file operations.
 
 .. method:: static PosixPath cwd()
 
-    Get current working directory.
+    Current working directory. Returns null on Windows.
 
-7.1.6 Additional Functions
+.. method:: static const char separator
+
+    Path separator; always ``'/'``.
+
+7.1.6 Path
++++++++++++
+
+Cross-platform path class. Construction splits out the root (``""``, ``"/"``,
+``"C:"``, ``"C:/"``, ``"//server/share"``, ``"\\\\?\\C:\\"``, …) and detects the
+separator; component logic shares the same private representation as
+``PosixPath``. The method set mirrors ``PosixPath``, with these additions:
+
+.. method:: std::string posixPath() const
+
+    Rebuild with ``/`` separators for ``safeJoinPath`` and URL joining.
+
+.. method:: std::string nativePath() const
+
+    Rebuild with the platform separator (``\`` on Windows, ``/`` elsewhere).
+    All filesystem operations use this form.
+
+.. method:: char separator() const
+
+    Separator detected for **this instance** (not a compile-time constant):
+    ``C:\\Users\\foo`` yields ``'\\'``, ``C:/Users/foo`` and ``/a/b`` yield
+    ``'/'``; mixed roots take the first separator in the root; no separator
+    (``""`` / ``"C:"``) falls back to ``'/'``.
+
+.. method:: std::string rootName() const
+
+    Return the root field.
+
+.. method:: static Path cwd()
+
+    Current working directory in native form, including on Windows.
+
+Construction folds ``.`` / ``..`` into the stored path (so ``Path("a/../b")``
+becomes ``"b"``). Under a ``\\?\`` verbatim prefix, ``..`` is not folded.
+Do not join untrusted segments with ``operator/`` — that can climb out of a
+base directory; use ``safeJoinPath`` instead. ``httpd``,
+``HttpResponse::file``, and ``HttpDiskCacheManager`` use ``Path`` so they work
+on Windows.
+
+7.1.7 Additional Functions
 +++++++++++++++++++++++++++
 
 .. method:: std::pair<std::string, std::string> safeJoinPath(const std::string &parentDir, const std::string &subPath)

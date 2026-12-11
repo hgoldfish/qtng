@@ -263,7 +263,7 @@ public:  // response factories for server side handlers
     static HttpResponse plain(const std::string &text, HttpStatus status = OK);
     static HttpResponse redirect(const std::string &location, HttpStatus status = MovedPermanently);
     static HttpResponse status(HttpStatus status);
-    static HttpResponse file(const PosixPath &path);
+    static HttpResponse file(const Path &path);
 
     bool isOk() const;
     bool hasNetworkError() const;
@@ -460,7 +460,7 @@ private:
 class HttpDiskCacheManager : public HttpCacheManager
 {
 public:
-    HttpDiskCacheManager(const PosixPath &cacheDir)
+    HttpDiskCacheManager(const Path &cacheDir)
         : cacheDir(cacheDir)
     {
     }
@@ -472,7 +472,7 @@ protected:
     virtual bool store(const std::string &url, const std::string &data);
     virtual std::string load(const std::string &url);
 protected:
-    PosixPath cacheDir;
+    Path cacheDir;
 };
 
 class HTTPError : public RequestError
