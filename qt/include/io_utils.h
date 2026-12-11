@@ -176,6 +176,80 @@ private:
 QDebug &operator<<(QDebug &, const PosixPath &);
 uint qHash(const PosixPath &path, uint seed = 0);
 
+class PathPrivate;
+class Path
+{
+public:
+    Path();
+    Path(const QString &path);
+    Path(const Path &other);
+#ifdef Q_COMPILER_RVALUE_REFS
+    Path(Path &&other);
+    Path &operator=(Path &&other) Q_DECL_NOTHROW;
+#endif
+    ~Path();
+    Path &operator=(const Path &other);
+    bool operator==(const Path &other) const;
+    inline bool operator!=(const Path &other) const { return !(*this == other); }
+public:
+    Path operator/(const QString &path) const;
+    Path operator|(const QString &path) const;
+public:
+    bool isNull() const;
+
+    bool isFile() const;
+    bool isDir() const;
+    bool isSymLink() const;
+    bool isAbsolute() const;
+    bool isExecutable() const;
+    bool isReadable() const;
+    bool isRelative() const;
+    bool isRoot() const;
+    bool isWritable() const;
+    bool exists() const;
+    qint64 size() const;
+
+    QString path() const;
+    QString posixPath() const;
+    QString nativePath() const;
+    QChar separator() const;
+    QString rootName() const;
+    QFileInfo fileInfo() const;
+    QString parentDir() const;
+    Path parentPath() const;
+    QString name() const;
+    QString baseName() const;
+    QString suffix() const;
+    QString completeBaseName() const;
+    QString completeSuffix() const;
+    QString toAbsolute() const;
+    QString relativePath(const QString &other) const;
+    QString relativePath(const Path &other) const;
+    bool isChildOf(const Path &other) const;
+    bool hasChildOf(const Path &other) const;
+
+    QDateTime created() const;
+    QDateTime lastModified() const;
+    QDateTime lastRead() const;
+
+    QStringList listdir() const;
+    QList<Path> children() const;
+
+    bool mkdir(bool createParents = false);
+    bool touch();
+    QSharedPointer<RawFile> open(const QString &mode = QString()) const;
+    QByteArray readall(bool *ok) const;
+
+    static Path cwd();
+    static QChar point;
+    static QString pointpoint;
+private:
+    QSharedDataPointer<PathPrivate> d;
+};
+
+QDebug &operator<<(QDebug &, const Path &);
+uint qHash(const Path &path, uint seed = 0);
+
 inline QString displayPath(const QUrl &url)
 {
     if (url.isLocalFile()) {

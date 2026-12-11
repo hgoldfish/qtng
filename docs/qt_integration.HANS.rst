@@ -167,6 +167,11 @@ API 覆盖
 ``UtpSocket``（及 ``createUtpConnection``）。
 2.0 新增模块包括 ``bencode``、``kademlia``、``noise``、``multi_stream``、``udp``。
 
+``qt/include/io_utils.h`` 提供 Qt 风格的 ``qtng::PosixPath``（仅 POSIX）与 ``qtng::Path``
+（跨平台，额外提供 ``posixPath()`` / ``nativePath()`` / ``separator()`` / ``rootName()``），
+均以 ``QString`` 接口封装 core 的路径实现；``displayPath()`` 也位于同一头文件。Qt 应用应直接
+使用这两个类型，不要自行实现路径拆分或规范化。
+
 ``Socket`` 同样提供 core 的批量数据报 API，但用 Qt 的 ``Datagram`` 值类型（负载为 ``QByteArray``，
 由其自身管理内存）：``recvfrom(QList<Datagram> *)`` 接收调用方先调整好尺寸并填好的列表（每个条目的
 ``QByteArray`` 就是可写缓冲），阻塞等待首个数据报后把已排队的取走；``sendto(const QList<Datagram> &)``

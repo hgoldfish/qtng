@@ -1110,6 +1110,290 @@ uint qHash(const PosixPath &path, uint seed)
     return qHash(path.path(), seed);
 }
 
+class PathPrivate : public QSharedData
+{
+public:
+    QTNG_NAMESPACE::Path core;
+};
+
+Path::Path()
+    : d(nullptr)
+{
+}
+
+Path::Path(const QString &path)
+    : d(new PathPrivate)
+{
+    d->core = QTNG_NAMESPACE::Path(toStdString(path));
+}
+
+Path::Path(const Path &other)
+    : d(other.d)
+{
+}
+
+Path::Path(Path &&other)
+    : d(std::move(other.d))
+{
+}
+
+Path::~Path() = default;
+
+Path &Path::operator=(const Path &other)
+{
+    d = other.d;
+    return *this;
+}
+
+Path &Path::operator=(Path &&other) noexcept
+{
+    d = std::move(other.d);
+    return *this;
+}
+
+bool Path::operator==(const Path &other) const
+{
+    if (!d && !other.d) {
+        return true;
+    }
+    if (!d || !other.d) {
+        return false;
+    }
+    return d->core == other.d->core;
+}
+
+Path Path::operator/(const QString &path) const
+{
+    Path result;
+    result.d = new PathPrivate;
+    result.d->core = d ? d->core / toStdString(path) : QTNG_NAMESPACE::Path();
+    return result;
+}
+
+Path Path::operator|(const QString &path) const
+{
+    return *this / path;
+}
+
+bool Path::isNull() const
+{
+    return !d || d->core.isNull();
+}
+
+bool Path::isFile() const { return !isNull() && d->core.isFile(); }
+bool Path::isDir() const { return !isNull() && d->core.isDir(); }
+bool Path::isSymLink() const { return !isNull() && d->core.isSymLink(); }
+bool Path::isAbsolute() const { return !isNull() && d->core.isAbsolute(); }
+bool Path::isExecutable() const { return !isNull() && d->core.isExecutable(); }
+bool Path::isReadable() const { return !isNull() && d->core.isReadable(); }
+bool Path::isRelative() const { return !isNull() && d->core.isRelative(); }
+bool Path::isRoot() const { return !isNull() && d->core.isRoot(); }
+bool Path::isWritable() const { return !isNull() && d->core.isWritable(); }
+bool Path::exists() const { return !isNull() && d->core.exists(); }
+
+qint64 Path::size() const
+{
+    return isNull() ? 0 : d->core.size();
+}
+
+QString Path::path() const
+{
+    return isNull() ? QString() : toQString(d->core.path());
+}
+
+QString Path::posixPath() const
+{
+    return isNull() ? QString() : toQString(d->core.posixPath());
+}
+
+QString Path::nativePath() const
+{
+    return isNull() ? QString() : toQString(d->core.nativePath());
+}
+
+QChar Path::separator() const
+{
+    return d ? QChar::fromLatin1(d->core.separator()) : QDir::separator();
+}
+
+QString Path::rootName() const
+{
+    return isNull() ? QString() : toQString(d->core.rootName());
+}
+
+QFileInfo Path::fileInfo() const
+{
+    return QFileInfo(path());
+}
+
+QString Path::parentDir() const
+{
+    return isNull() ? QString() : toQString(d->core.parentDir());
+}
+
+Path Path::parentPath() const
+{
+    Path result;
+    result.d = new PathPrivate;
+    result.d->core = isNull() ? QTNG_NAMESPACE::Path() : d->core.parentPath();
+    return result;
+}
+
+QString Path::name() const
+{
+    return isNull() ? QString() : toQString(d->core.name());
+}
+
+QString Path::baseName() const
+{
+    return isNull() ? QString() : toQString(d->core.baseName());
+}
+
+QString Path::suffix() const
+{
+    return isNull() ? QString() : toQString(d->core.suffix());
+}
+
+QString Path::completeBaseName() const
+{
+    return isNull() ? QString() : toQString(d->core.completeBaseName());
+}
+
+QString Path::completeSuffix() const
+{
+    return isNull() ? QString() : toQString(d->core.completeSuffix());
+}
+
+QString Path::toAbsolute() const
+{
+    return isNull() ? QString() : toQString(d->core.toAbsolute());
+}
+
+QString Path::relativePath(const QString &other) const
+{
+    return isNull() ? QString() : toQString(d->core.relativePath(toStdString(other)));
+}
+
+QString Path::relativePath(const Path &other) const
+{
+    if (isNull() || other.isNull()) {
+        return QString();
+    }
+    return toQString(d->core.relativePath(other.d->core));
+}
+
+bool Path::isChildOf(const Path &other) const
+{
+    return !isNull() && d->core.isChildOf(other.isNull() ? QTNG_NAMESPACE::Path() : other.d->core);
+}
+
+bool Path::hasChildOf(const Path &other) const
+{
+    return !isNull() && d->core.hasChildOf(other.isNull() ? QTNG_NAMESPACE::Path() : other.d->core);
+}
+
+QDateTime Path::created() const
+{
+    return isNull() ? QDateTime() : toQDateTime(QTNG_NAMESPACE::utils::DateTime::fromMSecsSinceEpoch(d->core.createdMsecsSinceEpoch()));
+}
+
+QDateTime Path::lastModified() const
+{
+    return isNull() ? QDateTime()
+                    : toQDateTime(QTNG_NAMESPACE::utils::DateTime::fromMSecsSinceEpoch(d->core.lastModifiedMsecsSinceEpoch()));
+}
+
+QDateTime Path::lastRead() const
+{
+    return isNull() ? QDateTime()
+                    : toQDateTime(QTNG_NAMESPACE::utils::DateTime::fromMSecsSinceEpoch(d->core.lastReadMsecsSinceEpoch()));
+}
+
+QStringList Path::listdir() const
+{
+    if (isNull()) {
+        return QStringList();
+    }
+    const vector<string> entries = d->core.listdir();
+    QStringList result;
+    for (const string &entry : entries) {
+        result.append(toQString(entry));
+    }
+    return result;
+}
+
+QList<Path> Path::children() const
+{
+    QList<Path> result;
+    if (isNull()) {
+        return result;
+    }
+    for (const QTNG_NAMESPACE::Path &child : d->core.children()) {
+        Path item;
+        item.d = new PathPrivate;
+        item.d->core = child;
+        result.append(item);
+    }
+    return result;
+}
+
+bool Path::mkdir(bool createParents)
+{
+    return !isNull() && d->core.mkdir(createParents);
+}
+
+bool Path::touch()
+{
+    return !isNull() && d->core.touch();
+}
+
+QSharedPointer<RawFile> Path::open(const QString &mode) const
+{
+    if (isNull()) {
+        return QSharedPointer<RawFile>();
+    }
+    return RawFile::open(nativePath(), mode);
+}
+
+QByteArray Path::readall(bool *ok) const
+{
+    if (isNull()) {
+        if (ok) {
+            *ok = false;
+        }
+        return QByteArray();
+    }
+    bool coreOk = false;
+    const string data = d->core.readall(&coreOk);
+    if (ok) {
+        *ok = coreOk;
+    }
+    return toQByteArray(data);
+}
+
+Path Path::cwd()
+{
+    Path result;
+    result.d = new PathPrivate;
+    result.d->core = QTNG_NAMESPACE::Path::cwd();
+    return result;
+}
+
+QChar Path::point = QChar::fromLatin1(QTNG_NAMESPACE::Path::point);
+QString Path::pointpoint = QString::fromLatin1(QTNG_NAMESPACE::Path::pointpoint);
+
+QDebug &operator<<(QDebug &debug, const Path &path)
+{
+    QDebugStateSaver saver(debug);
+    debug.nospace() << "Path(" << path.path() << ')';
+    return debug;
+}
+
+uint qHash(const Path &path, uint seed)
+{
+    return qHash(path.path(), seed);
+}
+
 QPair<QString, QString> safeJoinPath(const QString &parentDir, const QString &subPath)
 {
     const pair<string, string> joined =

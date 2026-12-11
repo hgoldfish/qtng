@@ -177,6 +177,12 @@ The binding exposes the full qtng 2.0 public surface with Qt types, plus 1.0 com
 ``createUtpConnection``). New 2.0 modules include
 ``bencode``, ``kademlia``, ``noise``, ``multi_stream``, and ``udp``.
 
+``qt/include/io_utils.h`` provides the Qt-style ``qtng::PosixPath`` (POSIX only) and
+``qtng::Path`` (cross-platform, adding ``posixPath()`` / ``nativePath()`` / ``separator()`` /
+``rootName()``), both wrapping the core path implementation with ``QString`` signatures;
+``displayPath()`` lives in the same header. Qt applications should use these types instead of
+rolling their own path splitting or normalization.
+
 ``Socket`` mirrors the core batch datagram API with a Qt ``Datagram`` value type whose payload is a
 ``QByteArray`` (which owns its memory): ``recvfrom(QList<Datagram> *)`` takes a list already sized and
 filled by the caller (each entry's ``QByteArray`` is the writable buffer), blocks for the first datagram
