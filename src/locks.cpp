@@ -365,19 +365,23 @@ public:
 };
 
 Condition::Condition()
-    : d_ptr(new ConditionPrivate())
+    : d_ptr(make_shared<ConditionPrivate>())
 {
 }
 
 Condition::~Condition()
 {
-    notify(d_ptr->waiters.size());
-    delete d_ptr;
+    // Wake everyone parked in wait(). They keep the private object alive through
+    // their own shared_ptr until they have removed themselves from `waiters`.
+    notify(static_cast<int>(d_ptr->waiters.size()));
 }
 
 bool Condition::wait(uint32_t msecs)
 {
-    NG_D(Condition);
+    // Hold a reference across the yield: this coroutine may be the last owner
+    // once the Condition itself is destroyed, and the cleanup below must not
+    // touch freed memory.
+    shared_ptr<ConditionPrivate> d = d_ptr;
     shared_ptr<Lock> waiter = make_shared<Lock>();
     if (!waiter->tryAcquire(0)) {
         return false;
@@ -449,15 +453,9 @@ EventPrivate::EventPrivate(Event *q)
 
 EventPrivate::~EventPrivate()
 {
-    if (!flag && condition.getting() > 0) {
-        condition.notifyAll();
-    }
-    for (Event *event : linkFrom) {
-        event->d_ptr->linkTo.erase(remove(event->d_ptr->linkTo.begin(), event->d_ptr->linkTo.end(), q_ptr), event->d_ptr->linkTo.end());
-    }
-    for (Event *event : linkTo) {
-        event->d_ptr->linkFrom.erase(remove(event->d_ptr->linkFrom.begin(), event->d_ptr->linkFrom.end(), q_ptr), event->d_ptr->linkFrom.end());
-    }
+    // Empty on purpose. ~Event() wakes parked waiters and unlinks before it
+    // drops its reference; this object may then stay alive in a waiter's
+    // shared_ptr until that waiter resumes.
 }
 
 void EventPrivate::set()
@@ -518,18 +516,36 @@ bool EventPrivate::wait(uint32_t msecs)
 }
 
 Event::Event()
-    : d_ptr(new EventPrivate(this))
+    : d_ptr(make_shared<EventPrivate>(this))
 {
 }
 
 Event::~Event()
 {
-    delete d_ptr;
+    shared_ptr<EventPrivate> d = d_ptr;
+    // A waiter holds its own reference and may resume after this destructor.
+    // Wake it now (with a set flag, so wait() returns instead of re-blocking)
+    // and unlink while both objects are still alive.
+    if (d->condition.getting() > 0) {
+        d->flag = true;
+        d->condition.notifyAll();
+    }
+    for (Event *event : d->linkFrom) {
+        event->d_ptr->linkTo.erase(remove(event->d_ptr->linkTo.begin(), event->d_ptr->linkTo.end(), this),
+                                   event->d_ptr->linkTo.end());
+    }
+    for (Event *event : d->linkTo) {
+        event->d_ptr->linkFrom.erase(remove(event->d_ptr->linkFrom.begin(), event->d_ptr->linkFrom.end(), this),
+                                     event->d_ptr->linkFrom.end());
+    }
+    d->linkFrom.clear();
+    d->linkTo.clear();
 }
 
 bool Event::tryWait(uint32_t msecs)
 {
-    NG_D(Event);
+    // See Condition::wait(): keep the private state alive across the yield.
+    shared_ptr<EventPrivate> d = d_ptr;
     return d->wait(msecs);
 }
 

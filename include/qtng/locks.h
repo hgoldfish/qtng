@@ -76,7 +76,10 @@ public:
     void notifyAll();
     std::uint32_t getting() const;
 private:
-    ConditionPrivate * const d_ptr;
+    // Shared ownership: a waiter copies this before it yields, so destroying the
+    // Condition while a coroutine is parked in wait() does not free the waiters
+    // list under that coroutine's feet.
+    std::shared_ptr<ConditionPrivate> d_ptr;
     NG_DECLARE_PRIVATE(Condition)
     NG_DISABLE_COPY(Condition)
 };
@@ -98,7 +101,9 @@ public:
     void link(Event &other);
     void unlink(Event &other);
 private:
-    EventPrivate * const d_ptr;
+    // Same lifetime rule as Condition: tryWait() holds a reference across the
+    // yield, so ~Event() may run first and must wake the waiter explicitly.
+    std::shared_ptr<EventPrivate> d_ptr;
     NG_DECLARE_PRIVATE(Event)
     NG_DISABLE_COPY(Event)
     friend class EventPrivate;

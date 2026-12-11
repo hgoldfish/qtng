@@ -209,15 +209,33 @@ inline bool ngFromBigEndian24(const char *data, std::size_t size, std::size_t *o
     Class(Class &&) = delete; \
     Class &operator=(Class &&) = delete;
 
+// NG_DECLARE_PRIVATE is used with both raw pimpl pointers and std::shared_ptr.
+// The smart-pointer overload lets a pimpl be kept alive across a coroutine
+// yield (Condition/Event need that: their owner may be destroyed while a
+// waiter is parked) without every other class paying for a shared_ptr.
+template<typename T, typename U>
+inline T *ngGetPtrHelper(U *p)
+{
+    // reinterpret_cast, not static_cast: subclasses such as VirtualChannel keep
+    // a DataChannelPrivate * and downcast it, just as the old macro did.
+    return reinterpret_cast<T *>(p);
+}
+
+template<typename T, typename U>
+inline T *ngGetPtrHelper(const std::shared_ptr<U> &p)
+{
+    return reinterpret_cast<T *>(p.get());
+}
+
 #define NG_DECLARE_PRIVATE(Class) \
     friend class Class##Private; \
     inline Class##Private *d_func() \
     { \
-        return reinterpret_cast<Class##Private *>(d_ptr); \
+        return ngGetPtrHelper<Class##Private>(d_ptr); \
     } \
     inline const Class##Private *d_func() const \
     { \
-        return reinterpret_cast<const Class##Private *>(d_ptr); \
+        return ngGetPtrHelper<Class##Private>(d_ptr); \
     }
 
 #define NG_D(Class) Class##Private * const d = d_func();
