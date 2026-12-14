@@ -218,9 +218,6 @@ public:
     void handleIncomingPacket(string payload);
     void wakeReceivers()
     {
-        for (uint32_t i = 0; i < activeReceivers; ++i) {
-            receivingQueue.putForcedly(string());
-        }
         creditEvent.set();
     }
     void finish(MultiStreamMaster::StreamError reason, bool discardPendingSends);
@@ -355,13 +352,7 @@ void MultiStreamSlavePrivate::finish(MultiStreamMaster::StreamError reason, bool
     if (discardPendingSends) {
         cleanSendingQueue();
     }
-    // Do NOT clear receivingQueue here: wakeReceivers() appends empty-string
-    // poison pills *after* any queued data, so a blocked receiver drains the
-    // remaining datagrams first and then observes EOF. Clearing the queue on a
-    // peer close (RESET / UserShutdown) silently dropped payloads that arrived
-    // in the same batch as the close -- the sender's close barrier already
-    // guarantees all data preceded the RESET, so the receiver must be allowed
-    // to read it.
+    receivingQueue.close();
     wakeReceivers();
     if (closeDone) {
         shared_ptr<ValueEvent<bool>> done = closeDone;
@@ -420,6 +411,7 @@ void MultiStreamSlavePrivate::releaseSendCredit(uint32_t bytes)
 
 void MultiStreamSlavePrivate::cleanSendingQueue()
 {
+    sendingQueue.close();
     while (!sendingQueue.isEmpty()) {
         WritingPacket writingPacket = sendingQueue.get();
         if (!writingPacket.done) {
