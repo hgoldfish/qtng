@@ -492,7 +492,14 @@ SlaveKcpStreamPrivate *SlaveKcpStreamPrivate::getPrivateHelper(KcpStream *s)
     return static_cast<SlaveKcpStreamPrivate *>(s->d_ptr);
 }
 
-int kcp_callback(const char *buf, int len, ikcpcb *, void *user)
+#ifdef DEBUG_PROTOCOL
+void kcp_writelog(const char *log, struct IKCPCB *, void *)
+{
+    ngDebug() << "[kcp] " << log;
+}
+#endif
+
+int kcp_callback(const char *buf, int len, ikcpcb *kcp, void *user)
 {
     KcpStreamPrivate *p = static_cast<KcpStreamPrivate *>(user);
     if (!p || !buf || len > 65535) {
@@ -552,6 +559,10 @@ KcpStreamPrivate::KcpStreamPrivate(KcpStream *q, uint32_t sessionId, uint32_t mt
 {
     kcp = ikcp_create(0, this);
     ikcp_setoutput(kcp, kcp_callback);
+#ifdef DEBUG_PROTOCOL
+    kcp->logmask = IKCP_LOG_IN_ACK | IKCP_LOG_OUT_ACK;
+    kcp->writelog = kcp_writelog;
+#endif
     ikcp_set_segment_allocator(kcp, &segmentPool, KcpSegmentPool::allocThunk, KcpSegmentPool::freeThunk);
     sendingQueueEmpty.set();
     sendingQueueNotFull.set();
@@ -589,7 +600,7 @@ void KcpStreamPrivate::applyFixedPolicy(uint32_t mtu)
     // are exactly sizeof(IKCPSEG) + mss.
     segmentPool.setClassSize(sizeof(IKCPSEG) + kcp->mss);
     kcp->rx_minrto = 30;
-    kcp->dead_link = 10;
+    kcp->dead_link = 1000;
     recalculateMemoryCap();
     applySendWindow();
 }
@@ -1241,6 +1252,9 @@ void KcpStreamPrivate::doUpdate()
                 error = Socket::SocketTimeoutError;
                 errorString = "KcpStream dead link.";
                 needForceClose = true;
+#ifdef DEBUG_PROTOCOL
+                ngDebug() << "kcp stream dead.";
+#endif
             } else if (!needForceClose) {
                 runTuner(now);
             }
@@ -2255,8 +2269,9 @@ void KcpStream::setTunerEnabled(bool enabled)
         ikcp_nodelay(d->kcp, -1, -1, 16, -1);
         d->tuner.lastFastResend = 16;
     } else {
-        ikcp_nodelay(d->kcp, -1, -1, 0, -1);
+        ikcp_nodelay(d->kcp, -1, -1, 10, -1);
         d->tuner.lastFastResend = 0;
+        d->kcp->fastlimit = -1;
     }
 }
 
