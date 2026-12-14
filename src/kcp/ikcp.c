@@ -846,7 +846,11 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		ikcp_shrink_buf(kcp);
 
 		if (cmd == IKCP_CMD_ACK) {
-			if (_itimediff(kcp->current, ts) >= 0) {
+			// 迟到的冗余 ACK 副本（sn 早已确认、sn < snd_una）带的是几秒前的老 ts，
+			// 用它更新 srtt 会把 rtt/rto 顶到秒级。只在 sn 属于真实在途窗口
+			// [snd_una, snd_nxt) 时才采样；parse_ack 仍按原样丢弃越界 sn。
+			if (_itimediff(sn, kcp->snd_una) >= 0 && _itimediff(sn, kcp->snd_nxt) < 0
+					&& _itimediff(kcp->current, ts) >= 0) {
 				ikcp_update_ack(kcp, _itimediff(kcp->current, ts));
 			}
 			ikcp_parse_ack(kcp, sn);
