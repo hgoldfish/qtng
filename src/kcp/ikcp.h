@@ -322,10 +322,6 @@ struct IKCPCB
 	int (*output)(const char *buf, int len, struct IKCPCB *kcp, void *user);
 	void (*writelog)(const char *log, struct IKCPCB *kcp, void *user);
 
-	// mKCP-style additions: compact ACK frames (IKCP_CMD_ACKN). See the
-	// block appended at the end of src/kcp/ikcp.c.
-	IUINT32 ackn_mode;			// 1 = compact ack frames, 0 = original
-
 	// Per-kcp segment allocator, installed by the embedder (KcpStream) via
 	// ikcp_set_segment_allocator(). NULL falls back to the global allocator
 	// hooks / malloc. Only ikcp_segment_new/delete use it; the control block,
@@ -428,10 +424,6 @@ void ikcp_allocator(void* (*new_malloc)(size_t), void (*new_free)(void*));
 
 // read conv
 IUINT32 ikcp_getconv(const void *ptr);
-
-// mKCP-style switch (compact ACK frames).
-// Defaults to disabled so behaviour is identical to the upstream ikcp.
-void ikcp_ackn_mode(ikcpcb *kcp, int enable);
 
 // Install a per-kcp allocator for segments (ikcp_segment_new/delete). `user` is
 // passed back to the callbacks unchanged. Pass NULL allocators to fall back to

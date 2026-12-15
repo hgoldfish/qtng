@@ -59,13 +59,11 @@ const char PACKET_TYPE_KEEPALIVE = 0x04;
 // DatagramLink delivers [cmd][payload...] with no leading ikcp conv. The 4-byte
 // headroom lets handleDatagram synthesize a zero conv in place for ikcp_input
 // (protocol v2) instead of allocating and memcpy'ing a new segment.
-// cmd 0x51-0x54 are the upstream KCP segment commands; 0x55 is the mKCP
-// compact ACK frame added in src/kcp/ikcp.c.
+// cmd 0x51-0x54 are the upstream KCP segment commands.
 const uint8_t PACKET_TYPE_KCP_PUSH = 81;  // 0x51
 const uint8_t PACKET_TYPE_KCP_ACK = 82;   // 0x52
 const uint8_t PACKET_TYPE_KCP_WASK = 83;  // 0x53
 const uint8_t PACKET_TYPE_KCP_WINS = 84;  // 0x54
-const uint8_t PACKET_TYPE_KCP_ACKN = 85;  // 0x55, compact ack frame (mKCP)
 
 // Size of the writable prefix reserved before every DatagramLink wire payload in
 // MasterKcpStreamPrivate recv buffers. Must stay in sync with handleDatagram,
@@ -83,7 +81,7 @@ static constexpr size_t kMaxDatagramSize = 1024 * 64;
 static bool isIkcpCommand(uint8_t cmd)
 {
     return cmd == PACKET_TYPE_KCP_PUSH || cmd == PACKET_TYPE_KCP_ACK || cmd == PACKET_TYPE_KCP_WASK
-            || cmd == PACKET_TYPE_KCP_WINS || cmd == PACKET_TYPE_KCP_ACKN;
+            || cmd == PACKET_TYPE_KCP_WINS;
 }
 
 //#define DEBUG_PROTOCOL 1
@@ -1397,12 +1395,6 @@ void KcpStreamPrivate::negotiateVersion(uint8_t peerVersion)
         return;
     }
     protocolVersion = static_cast<uint8_t>(min(static_cast<uint8_t>(protocolVersion), peerVersion));
-    // mKCP: the compact ACK frame (cmd 0x55) only exists on the v2 wire
-    // (conv is stripped at the outer framing layer), so it must be enabled
-    // and disabled together with the negotiated version. Old / asymmetric
-    // peers (v1, or a v2 peer without ackn support) would silently drop or
-    // mis-parse 0x55 frames.
-    ikcp_ackn_mode(kcp, protocolVersion == KcpStream::Version2);
 }
 
 MasterKcpStreamPrivate::MasterKcpStreamPrivate(shared_ptr<DatagramLink> link, KcpStream *q, uint32_t sessionId)
@@ -2304,18 +2296,17 @@ bool KcpStream::plaintextLooksCritical(const char *data, int32_t size)
         return false;
     }
     const uint8_t t = static_cast<uint8_t>(data[0]);
-    // CLOSE / KEEPALIVE tear down or probe the session; ACK / ACKN must not
-    // stall behind a single lossy path.
+    // CLOSE / KEEPALIVE tear down or probe the session; ACK must not stall
+    // behind a single lossy path.
     if (t == static_cast<uint8_t>(PACKET_TYPE_CLOSE)
             || t == static_cast<uint8_t>(PACKET_TYPE_KEEPALIVE)
-            || t == PACKET_TYPE_KCP_ACK
-            || t == PACKET_TYPE_KCP_ACKN) {
+            || t == PACKET_TYPE_KCP_ACK) {
         return true;
     }
     // Legacy DATA (0x01) still carries a full ikcp segment; cmd sits at offset 5.
     if (t == static_cast<uint8_t>(PACKET_TYPE_UNCOMPRESSED_DATA) && size >= 6) {
         const uint8_t cmd = static_cast<uint8_t>(data[5]);
-        if (cmd == PACKET_TYPE_KCP_ACK || cmd == PACKET_TYPE_KCP_ACKN) {
+        if (cmd == PACKET_TYPE_KCP_ACK) {
             return true;
         }
     }

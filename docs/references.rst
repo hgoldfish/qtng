@@ -4921,8 +4921,8 @@ Public knobs:
   srttMin, mss, resend counters, lossRate, deliveryBps).
 * ``plaintextLooksCritical(data, size)`` — static helper for multipath /
   redundant-send layers: true when the DatagramLink plaintext is CLOSE,
-  KEEPALIVE, native ikcp ACK (``0x52``), compact ACKN (``0x55``), or a legacy
-  ``DATA`` (``0x01``) wrapper whose ikcp cmd at offset 5 is ACK/ACKN.
+  KEEPALIVE, native ikcp ACK (``0x52``), or a legacy ``DATA`` (``0x01``)
+  wrapper whose ikcp cmd at offset 5 is ACK.
 
 When a segment hits ``dead_link`` retransmits, ``kcp->state`` becomes ``-1`` and
 ``KcpStream`` closes with ``SocketTimeoutError`` (``"KcpStream dead link."``).
@@ -4963,9 +4963,9 @@ Wire framing is unified:
 
 * DatagramLink delivers ``[1-byte cmd][payload...]`` with no leading ikcp ``conv``.
   The receive path reserves four bytes of headroom before the wire payload so
-  native ikcp commands (0x51–0x55; 0x55 is the mKCP compact ACK frame) can be
-  passed to ``ikcp_input`` with a zero ``conv`` without copying; legacy ``DATA``
-  (0x01) zeroes the overlaid conversation field in place.
+  native ikcp commands (0x51–0x54) can be passed to ``ikcp_input`` with a zero
+  ``conv`` without copying; legacy ``DATA`` (0x01) zeroes the overlaid
+  conversation field in place.
 * KcpStream control packets (CREATE_MULTIPATH / CLOSE / KEEPALIVE) always carry a
   4-byte big-endian ``sessionId`` at bytes 1–4. Pass the id to the constructor or
   use ``setSessionId()``.
@@ -4973,17 +4973,9 @@ Wire framing is unified:
   default) wraps segments as ``DATA`` with ``sessionId`` on the conv field;
   version 2 (``SlowSocket`` default) strips the four-byte ``conv`` and sends
   ``[cmd][payload...]``. Peers negotiate to ``min(local, peer)`` from the wire
-  format of incoming packets.
-
-mKCP-style ACK optimization (enabled on the version-2 wire): when both peers
-settle on ``protocolVersion`` 2, ACKs are packed into compact ``0x55`` ACKN
-frames — ``[conv(4)][cmd(1)=0x55][count(2)][wnd(2)][una(4)]`` followed by
-``[sn(4) + ts(4)]`` per ack — instead of one 24-byte ACK segment per data
-packet. The pending batch is drained on every flush, so a lost ACKN frame is
-recovered by the sender's data RTO exactly as a lost plain ACK would be.
-``src/kcp/ikcp.c`` exposes ``ikcp_ackn_mode()``; the optimization stays off by
-default, so the wire format is byte-identical to upstream ikcp when it is
-disabled.
+  format of incoming packets. ACKs always use upstream ikcp's per-segment
+  ``IKCP_CMD_ACK`` (0x52); ACK and data segments in the same ``ikcp_flush`` can
+  still share one UDP datagram subject to the MTU.
 
 Each ``KcpStream`` owns a per-session pool of ikcp segments (installed through
 ``ikcp_set_segment_allocator()``), so ``ikcp_segment_new``/``delete`` recycle

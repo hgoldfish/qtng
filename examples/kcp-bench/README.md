@@ -127,25 +127,15 @@ The large probe RTT under a bottleneck is the direct argument for pacing
 (P4): `ikcp_flush` emits a whole window per period, which a shallow-buffered
 path turns into queueing delay rather than throughput.
 
-Protocol fix: compact ACKs were holding the peer's window down
---------------------------------------------------------------
+Historical note: a removed compact-ACK (ACKN) experiment
+--------------------------------------------------------
 
-The first baseline run showed single-direction
-throughput pinned at ~9 MiB/s at MTU 1400 with 19968 spurious RTOs, while
-`--version 1` (which disables the version-2 compact-ACK path) reached 55 MiB/s
-with zero RTOs.
-
-Cause: `ikcp_flush_acks` kept the whole pending ACK batch until `interval*3` ms
-elapsed, including ACKs for data received after the last send. The peer's send
-window could not advance, so it RTO-retransmitted almost every segment and
-goodput was pinned at `window/(interval*3)` no matter what the send-budget
-Tuner computed.
-
-Fix: drain the batch on every flush (like `ackn_mode == 0`); a lost ACKN frame
-is recovered by data RTO. `rto_resends` drops from 19968 to 0 and
-single-direction goodput rises 6x (9.1 -> 55.3 MiB/s at MTU 1400); the
-version-1 vs version-2 gap closes (2.60 vs 1.73 -> 2.70 vs 2.47 MiB/s at RTT
-80ms + 1% loss).
+An earlier mKCP-style compact ACK frame (`IKCP_CMD_ACKN` / 0x55) was tried on
+the version-2 wire. A first cut that held the pending ACK batch behind a
+resend timer pinned single-direction goodput at ~9 MiB/s (vs ~55 MiB/s with
+plain ACKs). After draining every flush, v1 vs v2 goodput was essentially
+tied, so the feature was removed; ACKs are again plain per-segment
+`IKCP_CMD_ACK` on both protocol versions.
 
 Optimization experiments
 ------------------------
@@ -375,13 +365,13 @@ should be read as an upper bound, not as a prediction for a real bottleneck.
 ### Loss recovery is dominated by RTO retransmission
 
 `fast_resends` is 0 only when there is nothing to repair or when the packet rate
-is too low to reach the threshold. When acks are batched into `IKCP_CMD_ACKN`
-frames, `ikcp_ack_feed` folds every ack in a datagram into a single `maxack` and
-`ikcp_parse_fastack` runs once per `ikcp_input()` call, so `fastack` advances at
-most 1 per received datagram rather than 1 per acked segment. That does not make
-fast retransmit impossible -- it makes it a function of the packet rate: the
-threshold of 16 needs 16 datagrams to arrive within one RTO, which is a few
-milliseconds at the rates this Tuner now reaches. Measured with `fastresend = 16`:
+is too low to reach the threshold. `ikcp_parse_fastack` runs once per
+`ikcp_input()` call, so `fastack` advances at most 1 per received datagram
+(multiple ACK segments in the same UDP still collapse to one `maxack`). That
+does not make fast retransmit impossible -- it makes it a function of the
+packet rate: the threshold of 16 needs 16 datagrams to arrive within one RTO,
+which is a few milliseconds at the rates this Tuner now reaches. Measured with
+`fastresend = 16`:
 
 | config, 8s | goodput | rto_resends | fast_resends |
 | --- | --- | --- | --- |

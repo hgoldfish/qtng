@@ -4480,9 +4480,8 @@ listen/connect/accept、keepalive，以及自适应发送队列水位。它只�
   waitsnd、sndUna、sndNxt、sentSegs、rmtWnd、rcvWnd、rxSrtt、srttMin、mss、重传计数、
   lossRate、deliveryBps）。
 * ``plaintextLooksCritical(data, size)`` — 静态辅助函数，供多路径/冗余发送层使用：
-  当 DatagramLink 明文为 CLOSE、KEEPALIVE、原生 ikcp ACK（``0x52``）、紧凑 ACKN
-  （``0x55``），或旧版 ``DATA``（``0x01``）包装且偏移 5 处 ikcp cmd 为 ACK/ACKN
-  时返回 true。
+  当 DatagramLink 明文为 CLOSE、KEEPALIVE、原生 ikcp ACK（``0x52``），或旧版
+  ``DATA``（``0x01``）包装且偏移 5 处 ikcp cmd 为 ACK 时返回 true。
 
 当某段重传次数达到 ``dead_link`` 时，``kcp->state`` 置为 ``-1``，``KcpStream``
 以 ``SocketTimeoutError``（``"KcpStream dead link."``）关闭。``ikcp_wndsize``
@@ -4514,22 +4513,16 @@ listen/connect/accept、keepalive，以及自适应发送队列水位。它只�
 线成帧统一为：
 
 * DatagramLink 投递 ``[1 字节 cmd][payload...]``，不含前导 ikcp ``conv``。
-  接收缓冲区在线载荷前预留 4 字节 headroom，使原生 ikcp 命令（0x51–0x55；
-  其中 0x55 为 mKCP 紧凑 ACK 帧）无需拷贝即可交给 ``ikcp_input``（conv 置零）；
-  旧版 ``DATA``（0x01）则原地清零叠加的 conversation 字段。
+  接收缓冲区在线载荷前预留 4 字节 headroom，使原生 ikcp 命令（0x51–0x54）
+  无需拷贝即可交给 ``ikcp_input``（conv 置零）；旧版 ``DATA``（0x01）则原地
+  清零叠加的 conversation 字段。
 * KcpStream 控制包（CREATE_MULTIPATH / CLOSE / KEEPALIVE）始终在字节 1–4 携带
   4 字节大端 ``sessionId``。构造时传入，或使用 ``setSessionId()``。
 * ``protocolVersion`` 选择 ikcp 输出格式：版本 1（``KcpSocket`` 默认）将段包装为
   ``DATA`` 并在 conv 上叠加 ``sessionId``；版本 2（``SlowSocket`` 默认）剥掉
   4 字节 ``conv``，直接发送 ``[cmd][payload...]``。对端按入站线格式协商为
-  ``min(local, peer)``。
-
-mKCP 式 ACK 优化（在版本 2 线格式下启用）：当两端协商为 ``protocolVersion`` 2 时，
-ACK 打包进紧凑的 ``0x55`` ACKN 帧——``[conv(4)][cmd(1)=0x55][count(2)][wnd(2)][una(4)]``
-后接每个 ACK 的 ``[sn(4) + ts(4)]``——而不是每个数据包一个 24 字节 ACK 段。
-待发送批次每次 flush 都会清空，因此丢失的 ACKN 帧由发送端的数据 RTO 恢复，
-与丢失普通 ACK 时一致。``src/kcp/ikcp.c`` 暴露 ``ikcp_ackn_mode()``；
-该优化默认关闭，关闭时线格式与上游 ikcp 逐字节一致。
+  ``min(local, peer)``。ACK 始终使用上游 ikcp 的逐段 ``IKCP_CMD_ACK``（0x52）；
+  同一次 ``ikcp_flush`` 内的 ACK 与数据段仍可拼进同一 UDP 报文（受 MTU 限制）。
 
 每个 ``KcpStream`` 持有本会话的 ikcp 段池（经 ``ikcp_set_segment_allocator()`` 装载），
 使 ``ikcp_segment_new``/``delete`` 复用 mss 大小的段，而不是每个包调用两次

@@ -30,9 +30,6 @@ const IUINT32 IKCP_CMD_PUSH = 81;		// cmd: push data
 const IUINT32 IKCP_CMD_ACK  = 82;		// cmd: ack
 const IUINT32 IKCP_CMD_WASK = 83;		// cmd: window probe (ask)
 const IUINT32 IKCP_CMD_WINS = 84;		// cmd: window size (tell)
-const IUINT32 IKCP_CMD_ACKN = 85;		// cmd: compact ack frame (mKCP, see file end)
-const IUINT32 IKCP_ACKN_OVERHEAD = 13;	// ACKN frame header: conv(4)+cmd(1)+count(2)+wnd(2)+una(4)
-const IUINT32 IKCP_ACKN_ENTRY = 8;		// ACKN ack entry: sn(4) + ts(4)
 const IUINT32 IKCP_ASK_SEND = 1;		// need to send IKCP_CMD_WASK
 const IUINT32 IKCP_ASK_TELL = 2;		// need to send IKCP_CMD_WINS
 const IUINT32 IKCP_WND_SND = 32;
@@ -309,8 +306,6 @@ ikcpcb* ikcp_create(IUINT32 conv, void *user)
 	kcp->dead_link = IKCP_DEADLINK;
 	kcp->output = NULL;
 	kcp->writelog = NULL;
-
-	kcp->ackn_mode = 0;
 
 	kcp->seg_alloc_user = NULL;
 	kcp->seg_alloc = NULL;
@@ -736,43 +731,6 @@ static void ikcp_ack_get(const ikcpcb *kcp, int p, IUINT32 *sn, IUINT32 *ts)
 	if (ts) ts[0] = kcp->acklist[p * 2 + 1];
 }
 
-// Forward declaration for the mKCP addition appended at the end of this
-// file; ikcp_flush calls it before the definition appears.
-static char *ikcp_flush_acks(ikcpcb *kcp, char *buffer, char *ptr);
-
-
-// Feed one acknowledged segment (sn, ts) into the controller: update RTT
-// from the timestamp, remove the segment from snd_buf, and fold the ack into
-// the fastack accumulator (maxack/latest_ts) that ikcp_parse_fastack uses at
-// the end of ikcp_input. Shared by the single-segment ACK path and the
-// batched ACKN path so the two stay in lock-step.
-static void ikcp_ack_feed(ikcpcb *kcp, IUINT32 sn, IUINT32 ts, IUINT32 *maxack,
-	IUINT32 *latest_ts, int *flag)
-{
-	if (_itimediff(kcp->current, ts) >= 0) {
-		ikcp_update_ack(kcp, _itimediff(kcp->current, ts));
-	}
-	ikcp_parse_ack(kcp, sn);
-	ikcp_shrink_buf(kcp);
-	if (*flag == 0) {
-		*flag = 1;
-		*maxack = sn;
-		*latest_ts = ts;
-	} else {
-		if (_itimediff(sn, *maxack) > 0) {
-		#ifndef IKCP_FASTACK_CONSERVE
-			*maxack = sn;
-			*latest_ts = ts;
-		#else
-			if (_itimediff(ts, *latest_ts) > 0) {
-				*maxack = sn;
-				*latest_ts = ts;
-			}
-		#endif
-		}
-	}
-}
-
 
 //---------------------------------------------------------------------
 // parse data
@@ -854,7 +812,7 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		ikcp_log(kcp, IKCP_LOG_INPUT, "[RI] %d bytes", (int)size);
 	}
 
-	if (data == NULL || (int)size < (int)IKCP_ACKN_OVERHEAD) return -1;
+	if (data == NULL || (int)size < (int)IKCP_OVERHEAD) return -1;
 
 	while (1) {
 		IUINT32 ts, sn, len, una, conv;
@@ -862,54 +820,12 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		IUINT8 cmd, frg;
 		IKCPSEG *seg;
 
-		// The shortest legal segment is a 13-byte ACKN frame; anything
-		// shorter than that is trailing garbage.
-		if (size < (int)IKCP_ACKN_OVERHEAD) break;
+		if (size < (int)IKCP_OVERHEAD) break;
 
 		data = ikcp_decode32u(data, &conv);
 		if (conv != kcp->conv) return -1;
 
 		data = ikcp_decode8u(data, &cmd);
-
-		// mKCP compact ACK frame: [conv(4)][cmd=0x55][count(2)][wnd(2)][una(4)]
-		// followed by count * [sn(4) + ts(4)]. Variable length, so it cannot
-		// go through the fixed 24-byte segment decode below.
-		if (cmd == IKCP_CMD_ACKN) {
-			IUINT16 count;
-			IUINT32 una, j;
-
-			data = ikcp_decode16u(data, &count);
-			data = ikcp_decode16u(data, &wnd);
-			data = ikcp_decode32u(data, &una);
-			if (size < (long)IKCP_ACKN_OVERHEAD + (long)count * (long)IKCP_ACKN_ENTRY) {
-				return -2;
-			}
-			size -= (long)IKCP_ACKN_OVERHEAD + (long)count * (long)IKCP_ACKN_ENTRY;
-
-			kcp->rmt_wnd = wnd;
-			ikcp_parse_una(kcp, una);
-			ikcp_shrink_buf(kcp);
-
-			for (j = 0; j < count; j++) {
-				IUINT32 asn, ats;
-
-				data = ikcp_decode32u(data, &asn);
-				data = ikcp_decode32u(data, &ats);
-				ikcp_ack_feed(kcp, asn, ats, &maxack, &latest_ts, &flag);
-				if (ikcp_canlog(kcp, IKCP_LOG_IN_ACK)) {
-					ikcp_log(kcp, IKCP_LOG_IN_ACK,
-						"input ackn: sn=%lu rtt=%ld rto=%ld", (unsigned long)asn,
-						(long)_itimediff(kcp->current, ats),
-						(long)kcp->rx_rto);
-				}
-			}
-			continue;
-		}
-
-		// Fixed 24-byte segments; conv(4)+cmd(1) are already consumed, the
-		// remaining 19 bytes must be present or the frame is truncated.
-		if (size < (int)IKCP_OVERHEAD) break;
-
 		data = ikcp_decode8u(data, &frg);
 		data = ikcp_decode16u(data, &wnd);
 		data = ikcp_decode32u(data, &ts);
@@ -930,7 +846,28 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		ikcp_shrink_buf(kcp);
 
 		if (cmd == IKCP_CMD_ACK) {
-			ikcp_ack_feed(kcp, sn, ts, &maxack, &latest_ts, &flag);
+			if (_itimediff(kcp->current, ts) >= 0) {
+				ikcp_update_ack(kcp, _itimediff(kcp->current, ts));
+			}
+			ikcp_parse_ack(kcp, sn);
+			ikcp_shrink_buf(kcp);
+			if (flag == 0) {
+				flag = 1;
+				maxack = sn;
+				latest_ts = ts;
+			} else {
+				if (_itimediff(sn, maxack) > 0) {
+				#ifndef IKCP_FASTACK_CONSERVE
+					maxack = sn;
+					latest_ts = ts;
+				#else
+					if (_itimediff(ts, latest_ts) > 0) {
+						maxack = sn;
+						latest_ts = ts;
+					}
+				#endif
+				}
+			}
 			if (ikcp_canlog(kcp, IKCP_LOG_IN_ACK)) {
 				ikcp_log(kcp, IKCP_LOG_IN_ACK, 
 					"input ack: sn=%lu rtt=%ld rto=%ld", (unsigned long)sn, 
@@ -1056,7 +993,7 @@ void ikcp_flush(ikcpcb *kcp)
 	IUINT32 current = kcp->current;
 	char *buffer = kcp->buffer;
 	char *ptr = buffer;
-	int size;
+	int count, size, i;
 	IUINT32 resent, cwnd;
 	IUINT32 rtomin;
 	struct IQUEUEHEAD *p;
@@ -1076,10 +1013,17 @@ void ikcp_flush(ikcpcb *kcp)
 	seg.sn = 0;
 	seg.ts = 0;
 
-	// flush acknowledges: one segment per ack by default, or a compact
-	// IKCP_CMD_ACKN batch when ackn_mode is enabled (both implemented in
-	// ikcp_flush_acks, appended at the end of this file).
-	ptr = ikcp_flush_acks(kcp, buffer, ptr);
+	count = kcp->ackcount;
+	for (i = 0; i < count; i++) {
+		size = (int)(ptr - buffer);
+		if (size + (int)IKCP_OVERHEAD > (int)kcp->mtu) {
+			ikcp_output(kcp, buffer, size);
+			ptr = buffer;
+		}
+		ikcp_ack_get(kcp, i, &seg.sn, &seg.ts);
+		ptr = ikcp_encode_seg(ptr, &seg);
+	}
+	kcp->ackcount = 0;
 
 	// probe window size (if remote window size equals zero)
 	if (kcp->rmt_wnd == 0) {
@@ -1411,162 +1355,6 @@ IUINT32 ikcp_getconv(const void *ptr)
 	IUINT32 conv;
 	ikcp_decode32u((const char*)ptr, &conv);
 	return conv;
-}
-
-
-//=====================================================================
-// mKCP-STYLE ADDITIONS (appended after this change log)
-//=====================================================================
-//
-// CHANGE LOG — compact ACK frames
-// ---------------------------------
-// Context: this file is skywind3000's KCP. It was modified in the qtng
-// project to add one of mKCP's (V2Ray's modified-KCP) improvements:
-//
-//   1. ACK compression  — the native protocol sends one IKCP_CMD_ACK
-//      segment (24-byte overhead) per acknowledged data packet, so acking
-//      100 packets costs 100 * 24 = 2400 bytes. mKCP packs them into a
-//      single compact frame. Here we add IKCP_CMD_ACKN = 0x55:
-//
-//        [conv(4)][cmd(1)=0x55][count(2)][wnd(2)][una(4)]
-//        [sn(4) + ts(4)] x count
-//
-//      The 13-byte header carries the window advertisement and cumulative
-//      ack once instead of repeating them per ack; ts is kept so fast
-//      retransmission / RTT estimation keep working. 100 acks now cost
-//      13 + 800 = 813 bytes instead of 2400 (about 1/3).
-//
-// Original-code touch points (all tiny, semantics preserved when the new
-// mode is off):
-//   - top constants: adds IKCP_CMD_ACKN = 85 next to the other IKCP_CMD_*.
-//   - ikcp_create: initializes the new IKCPCB ackn_mode field.
-//   - ikcp_ack_get: a forward declaration of ikcp_flush_acks follows it,
-//                   because ikcp_flush uses it before its definition at the
-//                   end of this file.
-//   - ikcp_flush:  the per-ack segment loop was replaced by a single call
-//                  to ikcp_flush_acks(), which re-implements the original
-//                  loop when ackn_mode == 0.
-//
-// New public API (declared in ikcp.h):
-//   - ikcp_ackn_mode(kcp, 1/0)  enable/disable the mKCP behaviour
-//
-// Wire compatibility: the ACKN frame carries the leading conv like every
-// other segment, so the qtng KcpStream v2 outer framing (which strips the
-// 4-byte conv before the DatagramLink) needs no new special-casing beyond
-// recognising command byte 0x55. When ackn_mode is 0 the wire format is
-// byte-for-byte identical to upstream ikcp.
-//
-// Review history:
-//   - The first cut added ikcp_ack_clean(), which pruned the pending batch
-//     against the peer PUSH's `una`. That was wrong: una is the peer's
-//     rcv_nxt on *our* data, while the acklist tracks *our* progress on the
-//     peer's data — two unrelated sequence spaces. Under asymmetric traffic
-//     it silently deleted not-yet-confirmed acks, defeating the
-//     retransmission it was meant to protect. Removed.
-//   - The second review found the receive side was never implemented: the
-//     original ikcp_input rejected unknown cmd 0x55 with -3 (and the loop
-//     top rejected < 24-byte datagrams), so every ACKN frame the peer sent
-//     was dropped and ACK compression effectively did nothing — tests passed
-//     only because data retransmission covered the loss. Added the ACKN
-//     decode branch in ikcp_input and relaxed the entry checks to the 13-byte
-//     ACKN frame size. The two ACKN size constants live at the top of the
-//     file with the other IKCP_* constants (file-scope consts must precede
-//     their use in C; a first attempt put them here and broke ikcp_input).
-//   - The third review removed the ACK-retransmission timer (ack_resendts /
-//     ack_resent / ackn_maxresend / ackn_interval and ikcp_ackn_param). It
-//     held the *entire* pending batch — including acks for data received
-//     after the last send — until interval*3 ms elapsed, so the peer's send
-//     window could not advance and it RTO-retransmitted almost every
-//     segment. Measured on the qtng kcp-bench loopback harness this capped
-//     goodput at 9 MiB/s with 19968 spurious RTOs, versus 55 MiB/s and zero
-//     RTOs with ackn_mode off. A correct resend needs per-ack send
-//     bookkeeping (or an ack-of-ack) to stay bounded, which upstream KCP does
-//     not attempt; data RTO already recovers a lost ACKN frame, so the batch
-//     is now drained every flush, exactly like the ackn_mode == 0 path.
-//=====================================================================
-
-
-static char *ikcp_flush_acks(ikcpcb *kcp, char *buffer, char *ptr)
-{
-	int count = (int)kcp->ackcount;
-	int i;
-
-	if (count <= 0) return ptr;
-
-	// Original behaviour: one IKCP_CMD_ACK segment per ack, drained on every
-	// flush. Kept so ackn_mode == 0 is indistinguishable from upstream ikcp.
-	if (kcp->ackn_mode == 0) {
-		IKCPSEG seg;
-
-		seg.conv = kcp->conv;
-		seg.cmd = IKCP_CMD_ACK;
-		seg.frg = 0;
-		seg.wnd = ikcp_wnd_unused(kcp);
-		seg.una = kcp->rcv_nxt;
-		seg.len = 0;
-		seg.sn = 0;
-		seg.ts = 0;
-		for (i = 0; i < count; i++) {
-			int size = (int)(ptr - buffer);
-			if (size + (int)IKCP_OVERHEAD > (int)kcp->mtu) {
-				ikcp_output(kcp, buffer, size);
-				ptr = buffer;
-			}
-			ikcp_ack_get(kcp, i, &seg.sn, &seg.ts);
-			ptr = ikcp_encode_seg(ptr, &seg);
-		}
-		kcp->ackcount = 0;
-		return ptr;
-	}
-
-	// mKCP mode: pack the pending acks into compact IKCP_CMD_ACKN frames.
-	//
-	// New acks must go out on the flush that observes them. Holding the batch
-	// behind a resend timer starved the peer: acks for data received after the
-	// first flush sat for up to interval*3 ms, the peer's send window could not
-	// advance, and it RTO-retransmitted almost every segment -- throughput was
-	// pinned at window/(interval*3) no matter what the send-budget Tuner did.
-	// Drain every flush, exactly like the ackn_mode == 0 path, only with compact
-	// framing. A lost ACKN frame is recovered by data RTO, just as a lost plain
-	// ACK is when ackn_mode == 0.
-	i = 0;
-	while (i < count) {
-		int per = ((int)kcp->mtu - (int)IKCP_ACKN_OVERHEAD) / (int)IKCP_ACKN_ENTRY;
-		int batch, size, need, j;
-
-		if (per <= 0) break;
-		batch = count - i;
-		if (batch > per) batch = per;
-		size = (int)(ptr - buffer);
-		need = (int)IKCP_ACKN_OVERHEAD + batch * (int)IKCP_ACKN_ENTRY;
-		if (size > 0 && size + need > (int)kcp->mtu) {
-			ikcp_output(kcp, buffer, size);
-			ptr = buffer;
-		}
-		ptr = ikcp_encode32u(ptr, kcp->conv);
-		ptr = ikcp_encode8u(ptr, (IUINT8)IKCP_CMD_ACKN);
-		ptr = ikcp_encode16u(ptr, (IUINT16)batch);
-		ptr = ikcp_encode16u(ptr, (IUINT16)ikcp_wnd_unused(kcp));
-		ptr = ikcp_encode32u(ptr, kcp->rcv_nxt);
-		for (j = 0; j < batch; j++) {
-			IUINT32 sn, ts;
-
-			ikcp_ack_get(kcp, i + j, &sn, &ts);
-			ptr = ikcp_encode32u(ptr, sn);
-			ptr = ikcp_encode32u(ptr, ts);
-		}
-		i += batch;
-	}
-
-	kcp->ackcount = 0;
-	return ptr;
-}
-
-
-void ikcp_ackn_mode(ikcpcb *kcp, int enable)
-{
-	if (kcp == NULL) return;
-	kcp->ackn_mode = enable ? 1 : 0;
 }
 
 
