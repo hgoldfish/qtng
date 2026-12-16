@@ -4855,7 +4855,7 @@ case both are aborted). It is the byte-stream twin of ``DataChannel::exchange()`
     8 KiB when there is no meaningful hint) so each iteration moves exactly one datagram instead of
     splitting into several; too small a value just adds per-iteration overhead.
 
-  4294|8.2 KcpStream and DatagramLink
+8.2 KcpStream and DatagramLink
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 ``KcpStream`` (header ``qtng/kcp.h``) is the transport-agnostic KCP session core:
@@ -4870,47 +4870,21 @@ same session logic can run over UDP, ICMP, or other custom datagram transports.
 Public knobs:
 
 * ``setSendBufferLimit`` / ``sendBufferLimit`` — memory budget in **bytes**
-  (converted to segments via ``mss+72``); effective send window is
+  (converted to segments via ``mss+72``). Effective send window is
   ``min(Tuner budget, this limit, rmt_wnd)``. Cold-start budget is 256 segments.
-  The Tuner sizes the budget from a BBRv1-style controller: capacity is
-  ``btlBw * srttMin * gain`` and loss is never read as a capacity signal. An
-  app-limited period (``waitsnd == 0``, or this period sent far less than the
-  window) does not update the bandwidth estimate and never shrinks the window.
 * ``setTunerEnabled`` / ``tunerEnabled`` — when true (default, used by
-  ``KcpSocket``), the send-budget Tuner runs each period and ikcp
-  ``fastresend`` starts at 16 (Tuner may adapt it from reorder). When false,
-  the Tuner does not rewrite ``sendBudgetSegs`` and ``fastresend`` stays 0:
-  reordering is not a fast retransmit. SLOW multipath sets this to false and
-  drives the budget from outside. ``accept()`` slaves snapshot the flag at
-  construction, like MTU.
-  The Tuner follows BBRv1. Bandwidth is the **maximum** delivery-rate sample
-  over a recent window, and the propagation delay is the minimum srtt over a
-  10s window. A Startup/Drain/ProbeBW/ProbeRTT state machine turns those
-  estimates into a window target: Startup doubles toward
-  ``btlBw * srttMin * gain`` until the bandwidth estimate stops growing, Drain
-  pulls in-flight back down to the BDP after that overshoot, ProbeBW follows an
-  up-probe ceiling, and ProbeRTT drains to the 8-segment floor for 200ms at most
-  once per 10s to re-measure the delay floor. The window stays bounded by
-  ``setSendBufferLimit``.
-  Loss does not size the window at all: it is neither a threshold, nor a
-  multiplicative shrink, nor a per-period deduction, and the up-probe ignores it
-  entirely. This matters because the budget's own target is derived from the
-  achieved rate, which the window itself sets -- anything that shrinks the window
-  on loss also shrinks the estimate that sizes it, and on a high-bandwidth path
-  with random loss (a WiFi-shaped link) that feedback otherwise collapses the
-  window to its floor and throughput with it. ProbeBW instead raises a ceiling
-  that is independent of that estimate (x5/4 per period while the pipe is full
-  and the queue empty, x9/10 when a queue stands, never below the BDP) and
-  follows it directly. Pacing is still not implemented, so the probe's burst
-  behaviour is not yet ideal.
-  ``examples/kcp-bench/README.md`` (section P5) holds the measured comparison.
+  ``KcpSocket``), an internal BBRv1-style send-budget Tuner runs each period
+  and ikcp ``fastresend`` starts at 16 (may adapt from reorder). Loss is not
+  used as a capacity signal. When false, the Tuner does not rewrite
+  ``sendBudgetSegs`` and ``fastresend`` stays 0. SLOW multipath sets this to
+  false and drives the budget from outside. ``accept()`` slaves snapshot the
+  flag at construction, like MTU.
 * ``setSendBudgetSegs`` — write ``sendBudgetSegs`` and ``applySendWindow()``.
   Returns true only when the Tuner is disabled; otherwise returns false so an
   external budget is not overwritten by the next Tuner period. ``0`` is allowed
   (path cwnd exhausted → ``snd_wnd=0``). ``send`` / ``sendall`` then yield until
-  the window reopens, the connection closes, or ``tearDownTime`` elapses;
-  a latched not-full event does not busy-spin the thread. SLOW passes
-  ``Σ path availableSendBytes / wireSeg``.
+  the window reopens, the connection closes, or ``tearDownTime`` elapses.
+  SLOW passes ``Σ path availableSendBytes / wireSeg``.
 * ``setPacketSize`` / ``packetSize`` / ``payloadSizeHint`` — ikcp MTU.
   Accept()-ed slaves **snapshot** the master's MTU at construction; later
   ``setPacketSize()`` on the master does not propagate to existing slaves.

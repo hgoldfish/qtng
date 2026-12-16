@@ -4445,32 +4445,17 @@ listen/connect/accept、keepalive，以及自适应发送队列水位。它只�
 会话逻辑可以跑在 UDP、ICMP 或其它自定义报文通道上。
 
 * ``setSendBufferLimit`` / ``sendBufferLimit`` — 以**字节**计的内存预算
-  （经 ``mss+72`` 换算为段数）；生效发送窗口为 ``min(Tuner 额度, 该上限, rmt_wnd)``。
-  冷启动预算为 256 段。Tuner 按 BBRv1 风格控制律确定预算：容量由
-  ``btlBw * srttMin * gain`` 得出，丢包绝不作为容量信号。应用未填满窗口
-  （``waitsnd == 0``，或本拍发送量远小于窗口）时不更新带宽估计，也不收缩窗口。
+  （经 ``mss+72`` 换算为段数）。生效发送窗口为
+  ``min(Tuner 额度, 该上限, rmt_wnd)``。冷启动预算为 256 段。
 * ``setTunerEnabled`` / ``tunerEnabled`` — 为 true（默认，``KcpSocket`` 使用）时，
-  每拍运行发送预算 Tuner，且 ikcp ``fastresend`` 初值为 16（Tuner 可按乱序调整）。
-  为 false 时 Tuner 不再改写 ``sendBudgetSegs``，``fastresend`` 保持 0：乱序不触发
-  快重传。SLOW 多路径将其设为 false，并由外部写入预算。``accept()`` 得到的 slave
-  在创建时快照该标志，与 MTU 相同。
-  Tuner 遵循 BBRv1：带宽取最近一个窗口内交付速率的**最大值**，传播时延取 10s 窗口内
-  srtt 的最小值。Startup / Drain / ProbeBW / ProbeRTT 状态机据此确定窗口目标：Startup
-  以 ``btlBw * srttMin * gain`` 为目标倍增，直到带宽估计不再增长；Drain 在该过冲后
-  把在途数据压回 BDP；ProbeBW 跟随一个**上探测上限**；ProbeRTT 每 10s 至多一次、排空到
-  8 段下限并持续 200ms，用于重新测量时延下限。窗口始终受 ``setSendBufferLimit`` 封顶。
-  丢包完全不参与窗口大小：既不是门限，也不是乘性降窗，也不是每拍扣除；上探测亦完全
-  忽略丢包。这一点很关键——预算的目标本身取自实测速率，而实测速率又由窗口决定，于是
-  任何"因丢包而缩窗"的行为都会同时压小那个用来定窗的估计；在高带宽 + 随机丢包
-  （WiFi 型）链路上，这个反馈会直接把窗口和吞吐一起压到地板。因此 ProbeBW 改为抬高一个
-  **独立于该估计**的上限（管道满且无排队时每拍 ×5/4，出现排队时 ×9/10，且不低于 BDP）
-  并直接跟随它。pacing 仍未实现，故探测的突发行为尚不理想。
-  实测对比见 ``examples/kcp-bench/README.md`` 的 P5 节。
+  内部按 BBRv1 风格每拍调整发送预算，且 ikcp ``fastresend`` 初值为 16（可按乱序
+  调整）。丢包不作为容量信号。为 false 时 Tuner 不再改写 ``sendBudgetSegs``，
+  ``fastresend`` 保持 0。SLOW 多路径将其设为 false，并由外部写入预算。
+  ``accept()`` 得到的 slave 在创建时快照该标志，与 MTU 相同。
 * ``setSendBudgetSegs`` — 写入 ``sendBudgetSegs`` 并 ``applySendWindow()``。仅当
   Tuner 已关闭时返回 true；否则返回 false，避免外部预算被下一拍 Tuner 覆盖。
   允许 ``0``（路径 cwnd 耗尽 → ``snd_wnd=0``）。此时 ``send`` / ``sendall``
-  让出协程等待，直到窗口重新打开、连接关闭，或满 ``tearDownTime``；
-  不会在水位事件仍置位时占住线程空转。SLOW 传入
+  让出协程等待，直到窗口重新打开、连接关闭，或满 ``tearDownTime``。SLOW 传入
   ``Σ 路径 availableSendBytes / wireSeg``。
 * ``setPacketSize`` / ``packetSize`` / ``payloadSizeHint`` — ikcp MTU。
   ``accept()`` 得到的 slave 在**创建时**快照 master 的 MTU；之后在 master 上

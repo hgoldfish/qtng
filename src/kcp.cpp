@@ -10,7 +10,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
-#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -45,37 +44,13 @@ const char PACKET_TYPE_CREATE_MULTIPATH = 0x02;
 const char PACKET_TYPE_CLOSE = 0X03;
 const char PACKET_TYPE_KEEPALIVE = 0x04;
 
-// ikcp segment commands (see IKCP_CMD_* in ikcp.c). They share the unified cmd byte
-// (wire offset 0) with KcpStream / upper-layer types.
-//
-// Zero-copy recv layout (doReceive / doAccept -> handleDatagram):
-//
-//   buf:  [ headroom: 4 bytes ][ wire: cmd | payload... ]
-//          ^                    ^
-//          buf[0]               buf[kIkcpConvHeadroom]  <-- recvfrom writes here
-//                               |
-//                               wire pointer passed to handleDatagram
-//
-// DatagramLink delivers [cmd][payload...] with no leading ikcp conv. The 4-byte
-// headroom lets handleDatagram synthesize a zero conv in place for ikcp_input
-// (protocol v2) instead of allocating and memcpy'ing a new segment.
-// cmd 0x51-0x54 are the upstream KCP segment commands.
-const uint8_t PACKET_TYPE_KCP_PUSH = 81;  // 0x51
-const uint8_t PACKET_TYPE_KCP_ACK = 82;   // 0x52
-const uint8_t PACKET_TYPE_KCP_WASK = 83;  // 0x53
-const uint8_t PACKET_TYPE_KCP_WINS = 84;  // 0x54
+const uint8_t PACKET_TYPE_KCP_PUSH = 81;
+const uint8_t PACKET_TYPE_KCP_ACK = 82;
+const uint8_t PACKET_TYPE_KCP_WASK = 83;
+const uint8_t PACKET_TYPE_KCP_WINS = 84;
 
-// Size of the writable prefix reserved before every DatagramLink wire payload in
-// MasterKcpStreamPrivate recv buffers. Must stay in sync with handleDatagram,
-// which may write a zero conv at (buf - kIkcpConvHeadroom).
 static constexpr size_t kIkcpConvHeadroom = 4;
 
-// KcpStream convention: a datagram on the wire is capped at 64 KiB. A receive
-// slot is budgeted at exactly that, with the kIkcpConvHeadroom scratch prefix
-// reserved inside the budget, so the slot's wire capacity is
-// (kMaxDatagramSize - kIkcpConvHeadroom). That still covers the largest payload
-// a real UDP datagram can carry (65507 bytes), so nothing a link delivers is
-// truncated in practice.
 static constexpr size_t kMaxDatagramSize = 1024 * 64;
 
 static bool isIkcpCommand(uint8_t cmd)
@@ -88,87 +63,31 @@ static bool isIkcpCommand(uint8_t cmd)
 
 class SlaveKcpStreamPrivate;
 static constexpr uint32_t kDefaultMtu = 1400;
-static constexpr uint64_t kDefaultSendBufferLimit = 16ull * 1024ull * 1024ull;  // 16 MiB
-static constexpr uint32_t kInitialSendBudgetSegs = 256;                          // former Internet waterLine
-static constexpr uint32_t kSegOverheadBytes = 72;                                // ikcp overhead + path framing budget
+static constexpr uint64_t kDefaultSendBufferLimit = 16ull * 1024ull * 1024ull;
+static constexpr uint32_t kInitialSendBudgetSegs = 256;
+static constexpr uint32_t kSegOverheadBytes = 72;
 static constexpr size_t kReorderSampleCap = 32;
 static constexpr uint32_t kExternalRecvWndSegs = 16384;  // capped by memoryCapSegs (~11.8k at 16 MiB)
 
-// Datagrams drained per batched link->recvfrom() call. One kMaxDatagramSize
-// (64 KiB) slice per slot in a single scratch block, so a MasterKcpStreamPrivate
-// holds kRecvBatchSize * 64KiB (~2 MiB at 32) for its whole receive lifetime.
-// Larger batches cut recvmmsg syscalls on bulk transfers; smaller batches save
-// memory on connections that only trickle. Tunable here on purpose.
 static constexpr size_t kRecvBatchSize = 32;
 
-// BBRv1-flavoured send-budget controller (see KcpTuner). Capacity comes from a
-// bandwidth estimate plus a propagation-delay floor; loss is never read as a
-// capacity signal (see stepKcpSendBudgetBbr for the loss policy).
-
-// BtlBw is the maximum of the delivery-rate samples over a recent window, not
-// an average, so a single low period cannot drag the estimate under the path's
-// capacity. That is only half the story: rate = window / RTT still makes the BDP
-// a fixed point of the window, and on a low-RTT path (srttMin of a few ms) the
-// window is the binding constraint, so bdpSegs tracks whatever window is in use
-// instead of growing past it. kBwWindow bounds how many periods the maximum
-// looks back over.
 static constexpr size_t kBwWindow = 10;
 
-// Startup's ramp factor: Startup doubles toward bdpSegs * this until the
-// bandwidth estimate stops growing, and Drain then clamps back to bdpSegs
-// (kBbrDrainGain). Both read bdpSegs, and bdpSegs is derived from the achieved
-// delivery rate, which the window itself sets -- so on a low-RTT path the
-// feedback bites: srttMin of a few ms against the ~200ms sampling period implies
-// a BDP below the window in use, so the target lands under the current window and
-// the rate falls with it. ProbeBW is the state that escapes this, because its
-// window comes from a ceiling that is not derived from bdpSegs at all (see
-// stepKcpProbeCeiling); that is where the up-probe lives, and raising this
-// constant is not the way to fix a window that will not grow. BBRv1 uses 2.0
-// here too. See kcp-bench README section P5 for the measurements.
 static constexpr double kBbrCwndGain = 2.0;
 static constexpr double kBbrDrainGain = 1.0;
 
-// Startup exits when the windowed-max bandwidth fails to grow by this factor
-// for kBbrFullBwRounds periods (tcp_bbr.c bbr_check_full_bw_reached).
+static constexpr double kBbrStartupGain = 2.885;
+
 static constexpr double kBbrBwGrowThresh = 1.25;
 static constexpr uint32_t kBbrFullBwRounds = 3;
 
-// Floor for the Tuner's send budget, and the window ProbeRTT drains to. There is
-// no floor inside ikcp itself: ikcp_wndsize clamps snd_wnd only from above and
-// ikcp_send never consults it. The bound comes from here -- the stepper never
-// returns less than this, and applySendWindow floors the peer's rmt_wnd term at
-// the same value. Because ProbeRTT zeroes the loss deduction and clamps the
-// budget to this, the probe's window is exactly this, which is what makes the
-// "drained" exit test in runTuner satisfiable. Loss only ever deducts the
-// segments it actually lost, so it cannot push the tracked budget below this.
 static constexpr uint32_t kBbrMinSegs = 8;
 
-// ProbeRTT drains in-flight data for kBbrProbeRttDurationMs, at most once per
-// kBbrProbeRttIntervalMs, so the propagation-delay floor is re-measured on an
-// empty queue instead of a standing one. BBRv1 computes a small probe window
-// from its own gain; here the drain target is kBbrMinSegs, the floor the rest of
-// the Tuner also bottoms out at. The same constant is the "drained" exit test,
-// so target and test cannot drift apart and leave the probe unable to exit.
 static constexpr uint64_t kBbrProbeRttDurationMs = 200;
 static constexpr uint64_t kBbrProbeRttIntervalMs = 10000;
 
-// Counts every real heap allocation made for ikcp segments. A pooled reuse does
-// not count; only a pool miss that has to call malloc does. Exposed through
-// QTNG_NAMESPACE::kcpSegmentOsAllocationCount() so the benchmark can show the pool's effect.
 static std::atomic<uint64_t> g_segmentOsAllocs{0};
 
-// Per-KcpStream pool for ikcp segments.
-//
-// ikcp allocates one segment per data packet in each direction (ikcp_send and
-// ikcp_input), so a bulk transfer churns the allocator hard. KcpStream owns one
-// of these and installs it through ikcp_set_segment_allocator(), making the pool
-// strictly per-kcp: no cross-stream sharing and no lock.
-//
-// Every allocation carries a small header recording its true size, so a freed
-// block can be matched against the pooled class (the full-size mss segment) and
-// recycled; other sizes pass straight through to malloc/free. The class size is
-// set once mtu/mss are known and refreshed when mtu changes (a stale class would
-// hand out undersized buffers), which setClassSize() does by draining.
 class KcpSegmentPool
 {
 public:
@@ -224,8 +143,7 @@ public:
     }
 
 private:
-    // alignas(max_align_t): the payload handed to ikcp must keep the alignment
-    // malloc guarantees, so size the header to a full alignment unit.
+
     struct alignas(std::max_align_t) Header
     {
         size_t size;
@@ -244,11 +162,6 @@ private:
     size_t m_classSize = 0;
 };
 
-// BBRv1 controller states. Startup ramps the window multiplicatively until the
-// bandwidth estimate stops growing; Drain then pulls in-flight data back down to
-// the BDP; ProbeBW holds cwnd_gain, keeping the window above the BDP so the path
-// stays probed; ProbeRTT periodically drains the queue to re-measure the
-// propagation delay.
 enum class BbrState {
     Startup = 0,
     Drain,
@@ -256,10 +169,6 @@ enum class BbrState {
     ProbeRtt,
 };
 
-// Windowed maximum of delivery-rate samples. BBR keeps the maximum over a recent
-// window (tcp_bbr.c bbr_update_bw) instead of an average, because an average
-// sits below the path's capacity by construction and a window derived from it
-// can never reach the real BDP.
 struct BwSampler {
     double samples[kBwWindow] = {};
     uint64_t stamps[kBwWindow] = {};
@@ -273,11 +182,6 @@ struct BwSampler {
         next = (next + 1) % kBwWindow;
     }
 
-    // Recompute the maximum over samples newer than maxAgeMs. Once every sample
-    // has aged out there is no bandwidth evidence left, so the maximum is zero
-    // and the window falls back to the floor. Periods that skip record() are the
-    // app-limited ones, where the stepper refuses to shrink, so this only bites
-    // when a non-app-limited path genuinely stops delivering.
     void refresh(uint64_t now, uint64_t maxAgeMs)
     {
         double best = 0;
@@ -302,34 +206,25 @@ struct KcpTuner {
     uint32_t inflateStreak = 0;
     double lossRate = 0;
     uint32_t srttMin = 0;
-    // Wall-clock stamp of the newest srttMin minimum. BBR's RTprop is a minimum
-    // over a 10s window; a minimum older than that is allowed to decay.
+
     uint64_t srttMinStamp = 0;
     uint32_t reorderUs[kReorderSampleCap] = {};
     size_t reorderCount = 0;
     size_t reorderNext = 0;
-    // Receive direction. Kept apart from the send sampler: that one sizes the
-    // send budget, and a bulk downlink must not inflate it.
+
     uint32_t lastRcvNxt = 0;
 
-    // BBRv1 controller state.
     BbrState state = BbrState::Startup;
     BwSampler sendBw;
     BwSampler rcvBw;
-    // Startup exit bookkeeping (tcp_bbr.c bbr_check_full_bw_reached): the
-    // bandwidth the current growth round started from, and how many consecutive
-    // periods failed to beat it by kBbrBwGrowThresh.
+
     double fullBwBaseline = 0;
     uint32_t fullBwCount = 0;
-    // ProbeRTT scheduling, and the smallest RTT seen while drained (the fresh
-    // propagation-delay measurement). The budget itself needs no saving across
-    // the probe: ProbeBW recomputes it from the ceiling, and ProbeRTT always
-    // exits into ProbeBW (see runTuner).
+
     uint64_t lastProbeRtt = 0;
     uint64_t probeRttUntil = 0;
     uint32_t probeRttMinSrtt = 0;
-    // ProbeBW's window ceiling: the only up-probe, and deliberately independent
-    // of bdpSegs. Loss never moves it (see stepKcpProbeCeiling).
+
     uint32_t probeCeiling = 0;
 };
 
@@ -358,15 +253,7 @@ public:
     int32_t send(const char *data, int32_t size, bool all);
     int32_t recv(char *data, int32_t size, bool all);
     int32_t peek(char *data, int32_t size);
-    // Feed one DatagramLink packet into this KcpStream.
-    //
-    // Contract: `buf` points at the on-wire payload ([cmd][...]), and the caller
-    // MUST leave kIkcpConvHeadroom writable bytes immediately before `buf`
-    // (see doReceive / doAccept). handleDatagram may write into that headroom
-    // (v2: zero conv prefix) or mutate `buf` in place (v1: clear sessionId overlay)
-    // so ikcp_input can run without an extra heap copy.
-    // `remote` is the peer path for this datagram; CLOSE is ignored unless it matches
-    // the recorded remotePath (spoofed closes from other paths are dropped).
+
     bool handleDatagram(char *buf, uint32_t len, const DatagramPath &remote);
     void updateKcp();
     void updateStatus();
@@ -406,19 +293,14 @@ public:
     uint8_t protocolVersion;
     bool tunerEnabled;
     bool pendingForceClose = false;
-    // Set while the "update_kcp" coroutine is alive. updateKcp() runs on every
-    // send and every received datagram, and CoroutineGroup::get() is a linear
-    // scan with a string compare, so short-circuit with this flag.
+
     std::atomic<bool> updateRunning{false};
     KcpTuner tuner;
 
-    // Per-kcp ikcp segment pool; installed into kcp via ikcp_set_segment_allocator
-    // and re-sized whenever mtu/mss changes.
     KcpSegmentPool segmentPool;
 
     DatagramPath remotePath;
 };
-
 
 class MasterKcpStreamPrivate : public KcpStreamPrivate
 {
@@ -443,9 +325,7 @@ public:
     uint32_t nextSessionId();
     void doReceive();
     void doAccept();
-    // Handle one datagram whose wire payload sits at `wire` with kIkcpConvHeadroom
-    // writable bytes before it. Return false to stop the receive loop (session
-    // closed); true to continue with the next datagram.
+
     bool receiveOneDatagram(char *wire, uint32_t len, const DatagramPath &who);
     bool acceptOneDatagram(char *wire, uint32_t len, const DatagramPath &who);
     bool startReceivingCoroutine();
@@ -454,8 +334,7 @@ public:
     map<uint32_t, SlaveKcpStreamPrivate *> receiversBySessionId;
     shared_ptr<DatagramLink> link;
     Queue<KcpStream *> pendingSlaves;
-    // rawSend() calls startReceivingCoroutine() and CoroutineGroup::get() is a
-    // linear scan with a string compare; keep the spawn state in a flag instead.
+
     std::atomic<bool> receivingStarted{false};
 };
 
@@ -511,9 +390,7 @@ int kcp_callback(const char *buf, int len, ikcpcb *kcp, void *user)
     int32_t sentBytes;
     int32_t expectedBytes;
     if (p->protocolVersion == KcpStream::Version2) {
-        // ikcp outputs [conv][cmd|...]. v2 strips the unused 4-byte conv, so the
-        // datagram is the tail of kcp->buffer; send it straight from there instead
-        // of copying it into a std::string first.
+
         if (len < 5) {
             return -1;
         }
@@ -537,9 +414,7 @@ int kcp_callback(const char *buf, int len, ikcpcb *kcp, void *user)
 #ifdef DEBUG_PROTOCOL
         ngWarning() << "can not send packet.";
 #endif
-        // Do not close() here: ikcp_update holds kcpLock. close() → killall can
-        // switch to waiters that need the same lock (e.g. MultiStream::doSend),
-        // and link send paths must not run teardown under that lock.
+
         p->pendingForceClose = true;
         return -1;
     }
@@ -585,25 +460,19 @@ KcpStreamPrivate::~KcpStreamPrivate()
 
 void KcpStreamPrivate::applyFixedPolicy(uint32_t mtu)
 {
-    // Fixed Internet strategy. nocwnd=1 is load-bearing: ikcp only consumes
-    // cwnd at ikcp.c:1088 (`if (nocwnd == 0) cwnd = min(cwnd, ...)`). With
-    // nc=1 the cwnd path is unused and rate is governed by snd_wnd / rmt_wnd
-    // (Tuner). Do NOT change nc back to 0 — on multipath links reorder is
-    // treated as loss, cwnd collapses to 1, and dead_link can tear down a
-    // healthy connection.
+
     const uint32_t clampedMtu = max(mtu, 50u);
     // resend=0 disables fast retransmit. Tuner-on keeps the default (16, then
     // Tuner adapts). A later setTunerEnabled(false) switches to resend=10 with
     // an unlimited fastlimit; slaves of a tuner-off master use 0.
     const int resend = tunerEnabled ? 16 : 0;
-    ikcp_nodelay(kcp, /*nodelay=*/1, /*interval=*/10, /*resend=*/resend, /*nc=*/1);
+    ikcp_nodelay(kcp, 1, 10, resend, 1);
     if (!tunerEnabled) {
         tuner.lastFastResend = 0;
     }
     ikcp_setmtu(kcp, static_cast<int>(clampedMtu));
     ikcp_wndsize(kcp, 1024, 1024);
-    // The pool class size tracks mss: full-size segments (the only pooled class)
-    // are exactly sizeof(IKCPSEG) + mss.
+
     segmentPool.setClassSize(sizeof(IKCPSEG) + kcp->mss);
     kcp->rx_minrto = 30;
     kcp->dead_link = 1000;
@@ -673,8 +542,7 @@ void KcpStreamPrivate::applySendWindow()
     if (kcp->snd_wnd == sndTarget) {
         return;
     }
-    // ikcp_wndsize treats sndwnd==0 as "leave unchanged" (same as rcvwnd).
-    // External multipath backpressure needs a real zero so queue→buf stops.
+
     if (sndTarget == 0) {
         kcp->snd_wnd = 0;
     } else {
@@ -704,8 +572,7 @@ void KcpStreamPrivate::runTuner(uint64_t now)
     }
     const uint32_t srtt = kcp->rx_srtt > 0 ? static_cast<uint32_t>(kcp->rx_srtt) : 200u;
     const uint32_t period = max(200u, min(1000u, srtt));
-    // wall-clock can step backwards; same guard as tearDown/keepalive below.
-    // Refresh differentials so a later catch-up does not dump a huge Δuna into a tiny dtMs.
+
     if (tuner.lastSampleTs != 0 && now <= tuner.lastSampleTs) {
         tuner.lastSampleTs = now;
         tuner.lastSndUna = kcp->snd_una;
@@ -726,16 +593,9 @@ void KcpStreamPrivate::runTuner(uint64_t now)
     const uint32_t segBytes = kcp->mss + kSegOverheadBytes;
 
     const int waitsndNow = ikcp_waitsnd(kcp);
-    const uint32_t wndForLimit = kcp->snd_wnd > 0 ? kcp->snd_wnd : sendBudgetSegs;
-    // Empty queue, or this period sent far less than the window allows: the
-    // application (or the peer) is not filling the pipe. Do not treat that
-    // achieved rate as the path's capacity.
-    const bool appLimited = waitsndNow <= 0
-            || (wndForLimit > 0 && deltaSent * 4u < wndForLimit);
 
-    // Delivery rate, send direction: record this period's goodput as a BtlBw
-    // sample. App-limited periods carry no information about the path, so they
-    // are skipped rather than recorded as a low sample.
+    const bool appLimited = waitsndNow <= 0;
+
     if (!appLimited && deltaUna > 0 && dtMs > 0) {
         const double sampleBps = (static_cast<double>(deltaUna) * segBytes * 8.0 * 1000.0)
                 / static_cast<double>(dtMs);
@@ -747,11 +607,7 @@ void KcpStreamPrivate::runTuner(uint64_t now)
         const double sampleLoss = static_cast<double>(deltaLoss) / static_cast<double>(deltaSent);
         tuner.lossRate = tuner.lastSampleTs == 0 ? sampleLoss : (tuner.lossRate * 7.0 + sampleLoss) / 8.0;
     }
-    // Receive-rate evidence. A download-only stream never fills its send queue,
-    // so every period looks app-limited and the send sampler stays empty; the
-    // receive window then has no way to grow (see the rcv_wnd block below).
-    // rcv_nxt only advances on in-order new data, so this is goodput, not wire
-    // rate. A windowed maximum for the same reason as the send side.
+
     const uint32_t rcvNxt = kcp->rcv_nxt;
     const uint32_t deltaRcv = tuner.lastSampleTs == 0 ? 0 : (rcvNxt - tuner.lastRcvNxt);
     if (deltaRcv > 0 && dtMs > 0) {
@@ -761,12 +617,6 @@ void KcpStreamPrivate::runTuner(uint64_t now)
     }
     tuner.rcvBw.refresh(now, kBwWindow * static_cast<uint64_t>(period));
 
-    // RTprop floor: a running minimum that ages out. A new low resets the stamp;
-    // once the stamp is older than the ProbeRTT interval the minimum is stale,
-    // so let it drift up rather than pin a low value the path no longer has.
-    // ProbeRTT is the primary re-measurement -- it drains the queue and adopts
-    // the RTT it measures there, which may be higher than this floor. The drift
-    // is the backstop for a connection that stays app-limited and never probes.
     if (kcp->rx_srtt > 0) {
         const uint32_t cur = static_cast<uint32_t>(kcp->rx_srtt);
         if (tuner.srttMin == 0 || cur < tuner.srttMin) {
@@ -799,9 +649,6 @@ void KcpStreamPrivate::runTuner(uint64_t now)
     }
     const uint32_t inflight = kcp->snd_nxt - kcp->snd_una;
 
-    // Queuing delay: srtt above the RTprop floor. This is the controller's only
-    // congestion signal; loss is deliberately not used to infer capacity (see
-    // stepKcpSendBudgetBbr).
     const int32_t rttVar = kcp->rx_rttval > 0 ? kcp->rx_rttval : 0;
     const uint32_t qdelay = (kcp->rx_srtt > 0 && tuner.srttMin > 0
                              && static_cast<uint32_t>(kcp->rx_srtt) > tuner.srttMin)
@@ -818,21 +665,12 @@ void KcpStreamPrivate::runTuner(uint64_t now)
         tuner.inflateStreak = 0;
     }
 
-    // --- BBRv1 state machine: transitions ---------------------------------
-    //
-    // Startup/Drain/ProbeBW/ProbeRTT replace the old capacity probe, which raised
-    // a ceiling by 2x whenever the rate inched up and reset it to zero on any
-    // congestion -- a sawtooth between the floor and an overshoot. Congestion now
-    // pulls the window back to the BDP instead of discarding the bandwidth
-    // estimate, and the window target is always derived from that estimate
-    // (below).
     if (tuner.lastProbeRtt == 0) {
         tuner.lastProbeRtt = now;
     }
     if (tuner.state == BbrState::Startup) {
         if (!appLimited && btlBps > 0) {
-            // Exit once the windowed maximum stops growing
-            // (tcp_bbr.c bbr_check_full_bw_reached).
+
             if (btlBps >= tuner.fullBwBaseline * kBbrBwGrowThresh) {
                 tuner.fullBwBaseline = btlBps;
                 tuner.fullBwCount = 0;
@@ -842,12 +680,10 @@ void KcpStreamPrivate::runTuner(uint64_t now)
             }
         }
     } else if (tuner.state == BbrState::Drain) {
-        // Drain is done once in-flight data is back down to the BDP.
+
         if (inflight <= bdpSegs) {
             tuner.state = BbrState::ProbeBw;
-            // Seed the up-probe from the BDP this run measured. Done here rather
-            // than every period so a ProbeRTT that restores the budget does not
-            // also reset what the probe learned.
+
             if (tuner.probeCeiling == 0) {
                 tuner.probeCeiling = static_cast<uint32_t>(min<double>(memoryCapSegs,
                         static_cast<double>(bdpSegs) * kBbrCwndGain + 0.999));
@@ -859,35 +695,22 @@ void KcpStreamPrivate::runTuner(uint64_t now)
             tuner.probeRttUntil = now + kBbrProbeRttDurationMs;
             tuner.state = BbrState::ProbeRtt;
         } else {
-            // The ceiling is the only up-probe, and it moves on evidence about
-            // the queue alone: raise it while the pipe is full and the queue
-            // empty, trim it when a queue stands. Loss is not an input -- a
-            // lossy path is exactly the one that must keep probing, because the
-            // rate-derived BDP it would otherwise fall back on is dragged down
-            // by the same loss.
+
             const bool pipeFull = tuner.probeCeiling > 0 && inflight >= tuner.probeCeiling;
             const bool grow = !appLimited && pipeFull && !delayReduce;
             tuner.probeCeiling = stepKcpProbeCeiling(tuner.probeCeiling, bdpSegs, memoryCapSegs,
                                                     grow, delayReduce);
         }
-    } else {  // ProbeRtt: drain, tracking the RTT the drained queue actually shows.
+    } else {
         if (kcp->rx_srtt > 0) {
             const uint32_t cur = static_cast<uint32_t>(kcp->rx_srtt);
             tuner.probeRttMinSrtt = tuner.probeRttMinSrtt == 0 ? cur : min(tuner.probeRttMinSrtt, cur);
         }
-        // Done once the drain has run its time and in-flight data is back down
-        // to the probe window (kBbrMinSegs -- the same value the drain clamps to
-        // below, so this test cannot be unsatisfiable).
+
         if (now >= tuner.probeRttUntil && inflight <= kBbrMinSegs) {
             tuner.lastProbeRtt = now;
             tuner.srttMinStamp = now;
-            // The probe drained the queue precisely to re-measure the
-            // propagation delay, so adopt what it measured -- including a
-            // higher value. A floor that can only ratchet down keeps qdelay
-            // (srtt - srttMin) inflated after a route change raises the path's
-            // RTT, which then starves the window at a BDP computed from a stale
-            // minimum. A genuinely lower sample still pulls it back down on the
-            // next period's minimum.
+
             if (tuner.probeRttMinSrtt > 0) {
                 tuner.srttMin = tuner.probeRttMinSrtt;
             }
@@ -896,36 +719,21 @@ void KcpStreamPrivate::runTuner(uint64_t now)
         }
     }
 
-    // --- apply the (possibly just-updated) state to the window -------------
     if (tuner.state == BbrState::ProbeRtt) {
-        // A deliberate, temporary drain: clamp the budget straight to the probe
-        // window. The next period is ProbeBW, which sizes the budget from the
-        // ceiling again, so nothing needs saving across the probe. There is no
-        // target here either: the probe size is not derived from the bandwidth
-        // estimate, and walking to it would not drain promptly.
+
         sendBudgetSegs = kBbrMinSegs;
     } else if (tuner.state == BbrState::ProbeBw) {
-        // Follow the ceiling directly. Its own step (x5/4 up, x9/10 down) is
-        // already the gentle probe, so running it through the stepper's 1/8
-        // gap-closing would cascade two rate limiters and the slower one would
-        // decide: the ceiling climbs at 25% per period while the budget trails
-        // at ~7%, so the up-probe never reaches the path. Nothing to do when
-        // app-limited either: the ceiling already holds in that case.
-        //
-        // The max against bdpSegs is not redundant: the ceiling is only advanced
-        // inside this branch, so on the period that ProbeRTT exits into ProbeBw
-        // it is stale, and a BDP that grew during the probe must not be
-        // undercut.
+
         sendBudgetSegs = min(memoryCapSegs, max(kBbrMinSegs, max(bdpSegs, tuner.probeCeiling)));
     } else {
-        // Drain clamps to the BDP; Startup ramps on the BDP.
+
         uint32_t targetSegs;
         if (tuner.state == BbrState::Startup && btlBps <= 0) {
-            // No bandwidth sample yet: ramp toward the memory cap, like BBR's
-            // Startup before the first measurement lands.
-            targetSegs = memoryCapSegs;
+
+            targetSegs = min(memoryCapSegs, kInitialSendBudgetSegs);
         } else {
-            const double gain = tuner.state == BbrState::Drain ? kBbrDrainGain : kBbrCwndGain;
+            const double gain = tuner.state == BbrState::Startup ? kBbrStartupGain
+                                                               : kBbrDrainGain;
             targetSegs = static_cast<uint32_t>(min<double>(memoryCapSegs,
                     static_cast<double>(bdpSegs) * gain + 0.999));
         }
@@ -935,12 +743,6 @@ void KcpStreamPrivate::runTuner(uint64_t now)
                                              startupGrow, kBbrMinSegs);
     }
 
-    // Adapt fastresend only when this period produced new reorder evidence,
-    // stepping at most ±2 toward the P95-derived target. Gating on the
-    // cumulative ring (reorderCount>0) used to keep walking toward a stale
-    // near-zero P95 long after reorder stopped.
-    // Multipath (tuner off) never reaches here. Single-path adapts fastresend
-    // when this period produced new reorder evidence.
     if (haveNewReorder) {
         const uint32_t reorderMs = reorderP95Us(tuner) / 1000u;
         const uint32_t interval = max<uint32_t>(static_cast<uint32_t>(kcp->interval), 1u);
@@ -957,17 +759,6 @@ void KcpStreamPrivate::runTuner(uint64_t now)
         }
     }
 
-    // Grow rcv_wnd with the receive-direction BDP; never shrink. Shrinking below
-    // in-flight capacity deadlocks sequential sendall→recvall once the peer
-    // advertises wnd=0.
-    //
-    // rcv_wnd starts at the fixed 1024 segments from applyFixedPolicy. Sizing it
-    // from the send direction alone pinned every download-only stream at those
-    // 1024 segments (≈1.3MB at the default MTU), so downlink throughput was capped
-    // at 1024 segments / RTT no matter how fast the path was. bdpSegs above is
-    // derived from the send sampler alone, which stays empty for a bulk downlink
-    // (every period is app-limited, see above), so recompute only when the
-    // receive rate is the larger of the two.
     const double rcvRateBps = max(tuner.rcvBw.maxBps, btlBps);
     uint32_t rcvBdpSegs = bdpSegs;
     if (rcvRateBps > btlBps && segBytes > 0) {
@@ -975,7 +766,7 @@ void KcpStreamPrivate::runTuner(uint64_t now)
         rcvBdpSegs = max(8u, static_cast<uint32_t>(rcvBdpBytes / segBytes + 0.999));
     }
     if (rcvRateBps > 0) {
-        const uint32_t computed = min(0xFFFFu, max(128u /* IKCP_WND_RCV */,
+        const uint32_t computed = min(0xFFFFu, max(128u ,
                                                   min(memoryCapSegs, (rcvBdpSegs * 3) / 2)));
         if (computed > kcp->rcv_wnd && (computed - kcp->rcv_wnd) * 5 >= kcp->rcv_wnd) {
             ikcp_wndsize(kcp, 0, static_cast<int>(computed));
@@ -1035,9 +826,7 @@ int32_t KcpStreamPrivate::send(const char *data, int32_t size, bool all)
         {
             ScopedLock<RLock> l(kcpLock);
             applySendWindow();
-            // snd_wnd==0 is intentional path backpressure: stop accepting app
-            // data so undrainable snd_queue does not accumulate (close() waits
-            // on sendingQueueEmpty; queue never moves to buf while wnd is 0).
+
             const uint32_t sndWnd = kcp->snd_wnd;
             const int waiting = ikcp_waitsnd(kcp);
             mss = kcp->mss;
@@ -1045,19 +834,13 @@ int32_t KcpStreamPrivate::send(const char *data, int32_t size, bool all)
                 room = 0;
             } else {
                 const uint32_t busyThreshold = sndWnd + max(8u, sndWnd / 5u);
-                // updateStatus() only clears sendingQueueNotFull once waitsnd is
-                // *past* busyThreshold. Stopping at == leaves the event set, and
-                // tryWait returns immediately — sendall then spins until tearDown.
+
                 if (waiting >= 0 && static_cast<uint32_t>(waiting) <= busyThreshold) {
                     room = busyThreshold - static_cast<uint32_t>(waiting) + 1u;
                 }
             }
             if (room == 0) {
-                // Level-triggered: a set() from when the window was open stays
-                // latched after snd_wnd drops to 0. tryWait() would then return
-                // without yielding and this coroutine would pin the thread
-                // (SIGINT shutdown never runs). Clear under the same lock that
-                // observed no room; nothing runs before tryWait() below.
+
                 sendingQueueNotFull.clear();
             }
         }
@@ -1088,9 +871,7 @@ int32_t KcpStreamPrivate::send(const char *data, int32_t size, bool all)
         if (mss == 0) {
             mss = 1;
         }
-        // Fill the open window in one pass. send() still returns after one
-        // segment; sendall() keeps going until the window or the buffer ends,
-        // and only then waits.
+
         bool failed = false;
         uint32_t filled = 0;
         while (count < size && filled < room) {
@@ -1143,8 +924,7 @@ int32_t KcpStreamPrivate::recv(char *data, int32_t size, bool all)
         const int peeksize = ikcp_peeksize(kcp);
         if (peeksize > 0) {
             if (!all && peeksize <= size) {
-                // The next message fits the caller's buffer: let ikcp_recv fill it
-                // directly, skipping the temp string + append + memcpy.
+
                 ScopedLock<RLock> l(kcpLock);
                 const int readBytes = ikcp_recv(kcp, data, size);
                 if (readBytes > 0) {
@@ -1207,8 +987,6 @@ bool KcpStreamPrivate::handleDatagram(char *buf, uint32_t len, const DatagramPat
         return true;
     };
 
-    // Wire: [cmd][payload...] (no leading conv). Requires headroom before buf —
-    // see kIkcpConvHeadroom and the layout comment at the top of this file.
     if (len < 1) {
         return true;
     }
@@ -1219,15 +997,13 @@ bool KcpStreamPrivate::handleDatagram(char *buf, uint32_t len, const DatagramPat
         negotiateVersion(KcpStream::Version1);
     }
     if (isIkcpCommand(cmd)) {
-        // v2: write zero conv into the caller's headroom, then feed
-        // [0][0][0][0][cmd][payload...] without allocating a temporary string.
+
         ngToBigEndian<uint32_t>(0, reinterpret_cast<uint8_t *>(buf - kIkcpConvHeadroom));
         return feedIkcp(buf - kIkcpConvHeadroom, len + static_cast<uint32_t>(kIkcpConvHeadroom));
     }
     switch (cmd) {
     case PACKET_TYPE_UNCOMPRESSED_DATA:
-        // Legacy v1: [0x01][ikcp segment; conv carries sessionId overlay].
-        // Clear conv in place (caller already read sessionId) and feed from buf+1.
+
         if (len < 6) {
             return true;
         }
@@ -1247,25 +1023,24 @@ bool KcpStreamPrivate::handleDatagram(char *buf, uint32_t len, const DatagramPat
             close(true);
             return false;
         }
-        // Ignore CLOSE from a path that is not the recorded peer.
+
         return true;
     case PACKET_TYPE_KEEPALIVE:
         lastActiveTimestamp = static_cast<uint64_t>(utils::DateTime::currentMSecsSinceEpoch());
         remotePath = remote;
         return true;
     default:
-        // Unknown / upper-layer cmd: ignore at KcpStream.
+
         return true;
     }
 }
 
 void KcpStreamPrivate::doUpdate()
 {
-    // in close(), state is set to Socket::UnconnectedState but error = NoError.
+
     while (state == Socket::ConnectedState || (state == Socket::UnconnectedState && error == Socket::NoError)) {
         uint64_t now = static_cast<uint64_t>(utils::DateTime::currentMSecsSinceEpoch());
-        // now and lastActiveTimestamp both are unsigned int, we should check which is larger before apply minus
-        // operator to them.
+
         if (now > lastActiveTimestamp && (now - lastActiveTimestamp > tearDownTime)
             && state == Socket::ConnectedState) {
 #ifdef DEBUG_PROTOCOL
@@ -1276,7 +1051,7 @@ void KcpStreamPrivate::doUpdate()
             close(true);
             return;
         }
-        uint32_t current = static_cast<uint32_t>(now - zeroTimestamp);  // impossible to overflow.
+        uint32_t current = static_cast<uint32_t>(now - zeroTimestamp);
         bool needForceClose = false;
         {
             ScopedLock<RLock> l(kcpLock);
@@ -1297,8 +1072,7 @@ void KcpStreamPrivate::doUpdate()
                 runTuner(now);
             }
         }
-        // close() outside kcpLock: teardown killall/abort must not run while send()
-        // waiters are blocked on the same lock.
+
         if (needForceClose) {
             close(true);
             return;
@@ -1307,8 +1081,6 @@ void KcpStreamPrivate::doUpdate()
             return;
         }
 
-        // now and lastKeepaliveTimestamp both are unsigned int, we should check which is larger before apply minus
-        // operator to them.
         if (now > lastKeepaliveTimestamp && (now - lastKeepaliveTimestamp > 1000 * 5)
             && state == Socket::ConnectedState) {
             const string &packet = makeKeepalivePacket();
@@ -1331,17 +1103,14 @@ void KcpStreamPrivate::doUpdate()
         uint32_t interval = ts - current;
         if (interval > 0) {
             forceToUpdate.close();
-            forceToUpdate.tryWait(interval);  // timeout continue
+            forceToUpdate.tryWait(interval);
         }
     }
 }
 
 void KcpStreamPrivate::updateKcp()
 {
-    // replace=false: CoroutineGroup already keeps one "update_kcp". A second
-    // call just returns that coroutine; waking forceToUpdate is enough.
-    // The updateRunning flag avoids the string-keyed lookup on this hot path
-    // (called for every send and every received datagram).
+
     if (!updateRunning.load()) {
         operations->spawnWithName("update_kcp", [this] {
             doUpdate();
@@ -1368,8 +1137,7 @@ void KcpStreamPrivate::updateStatus()
     } else {
         sendingQueueEmpty.clear();
     }
-    // snd_wnd==0: never advertise room — even with an empty queue — or send()
-    // will see notFull set + room==0 and spin on tryWait.
+
     if (sndWnd == 0) {
         sendingQueueNotFull.clear();
         q_ptr->busy.set();
@@ -1400,7 +1168,7 @@ void KcpStreamPrivate::updateStatus()
 string KcpStreamPrivate::makeDataPacket(const char *data, int32_t size)
 {
     if (protocolVersion == KcpStream::Version2) {
-        // ikcp outputs [conv][cmd|frg|wnd|...]; strip the unused conv on the wire.
+
         if (size < 5) {
             return string();
         }
@@ -1415,7 +1183,7 @@ string KcpStreamPrivate::makeDataPacket(const char *data, int32_t size)
 
 string KcpStreamPrivate::makeShutdownPacket(uint32_t sessionId)
 {
-    // Pad to a random length in [5, 64) so control packets are not fixed-size.
+
     const int size = 5 + static_cast<int>(RandomGenerator::global().bounded(64 - 5));
     string packet = randomBytes(size);
     packet[0] = PACKET_TYPE_CLOSE;
@@ -1455,7 +1223,6 @@ MasterKcpStreamPrivate::MasterKcpStreamPrivate(shared_ptr<DatagramLink> link, Kc
 {
 }
 
-
 MasterKcpStreamPrivate::~MasterKcpStreamPrivate()
 {
     MasterKcpStreamPrivate::close(true);
@@ -1484,13 +1251,10 @@ bool MasterKcpStreamPrivate::isValid() const
     return state == Socket::ConnectedState || state == Socket::BoundState || state == Socket::ListeningState;
 }
 
-
 bool MasterKcpStreamPrivate::close(bool force)
 {
     receivingStarted.store(false);
-    // if `force` is true, must not block. see doUpdate()
-    // Never leave Connected→Unconnected without the cleanup below: an early
-    // return after the state flip made later close()/destructor skip killall.
+
     if (state == Socket::UnconnectedState) {
         return true;
     } else if (state == Socket::ConnectedState) {
@@ -1507,9 +1271,7 @@ bool MasterKcpStreamPrivate::close(bool force)
                     rawSend(packet.data(), packet.size());
                 }
             } catch (...) {
-                // close() can run from a destructor while the current coroutine is being killed.
-                // Waiting on the queue would raise the kill exception out of the destructor
-                // (noexcept -> terminate), so fall through to the non-blocking cleanup below.
+
             }
         }
     } else if (state == Socket::ListeningState) {
@@ -1523,10 +1285,7 @@ bool MasterKcpStreamPrivate::close(bool force)
         }
         this->receiversByHostAndPort.clear();
         if (force) {
-            // force-close is called from destructors / doUpdate() and must not block:
-            // CoroutineGroup::each() joins, and joining from a coroutine that is being
-            // killed raises CoroutineExitException out of a destructor (noexcept -> terminate).
-            // SlaveKcpStreamPrivate::close(true) is non-blocking, so close inline.
+
             for (SlaveKcpStreamPrivate *receiver : receivers) {
                 if (receiver) {
                     receiver->close(true);
@@ -1540,10 +1299,7 @@ bool MasterKcpStreamPrivate::close(bool force)
                     }
                 }, receivers, 10);
             } catch (...) {
-                // close() can run from a destructor while the current coroutine is being killed.
-                // each() joins, and joining raises the kill exception out of the destructor. The
-                // streams are closed here non-blockingly instead; close(true) is idempotent, so
-                // streams already closed by the aborted each() are simply skipped.
+
                 for (SlaveKcpStreamPrivate *receiver : receivers) {
                     if (receiver) {
                         receiver->close(true);
@@ -1552,7 +1308,7 @@ bool MasterKcpStreamPrivate::close(bool force)
             }
         }
         receiversBySessionId.clear();
-    } else {  // BoundState
+    } else {
         state = Socket::UnconnectedState;
         link->abort();
         return true;
@@ -1563,11 +1319,10 @@ bool MasterKcpStreamPrivate::close(bool force)
         delete pendingSlaves.get();
     }
 
-    // connected and listen state would do more cleaning work.
     operations->killall();
-    // always kill operations before release resources.
+
     link->abort();
-    // awake all pending recv()/send()
+
     receivingQueueNotEmpty.set();
     sendingQueueEmpty.set();
     sendingQueueNotFull.set();
@@ -1599,12 +1354,7 @@ uint32_t MasterKcpStreamPrivate::nextSessionId()
 
 void MasterKcpStreamPrivate::doReceive()
 {
-    // Batch receive. One contiguous heap block holds kRecvBatchSize slots of
-    // kMaxDatagramSize bytes each (~2 MiB at 32) — far too big for the stack,
-    // and a single allocation beats kRecvBatchSize of them. Each slot reserves
-    // kIkcpConvHeadroom inside it in front of the wire payload, so the link
-    // writes straight where handleDatagram expects it (see the file-top layout
-    // comment) and one recvmmsg fills many slots.
+
     const size_t recvBufSize = kMaxDatagramSize;
     unique_ptr<char[]> scratch(new (std::nothrow) char[kRecvBatchSize * recvBufSize]);
     if (!scratch) {
@@ -1613,7 +1363,7 @@ void MasterKcpStreamPrivate::doReceive()
     }
     vector<Datagram> datagrams(kRecvBatchSize);
     while (true) {
-        // recvfrom shrinks the vector; rebuild it for the next round.
+
         datagrams.resize(kRecvBatchSize);
         for (size_t i = 0; i < kRecvBatchSize; ++i) {
             datagrams[i].data = scratch.get() + i * recvBufSize + kIkcpConvHeadroom;
@@ -1631,10 +1381,7 @@ void MasterKcpStreamPrivate::doReceive()
             if (datagram.len < 1) {
                 continue;
             }
-            // Prefer the datagram's own address. A link whose DatagramPath key
-            // is opaque reports none, and a connected stream has exactly one
-            // peer, so fall back to the path recorded at connect() instead of
-            // dropping the session.
+
             DatagramPath who = UdpDatagramPath(datagram.addr, datagram.port).toPath();
             if (who.isNull()) {
                 who = remotePath;
@@ -1643,7 +1390,7 @@ void MasterKcpStreamPrivate::doReceive()
                 MasterKcpStreamPrivate::close(true);
                 return;
             }
-            // datagram.data points at its slot + kIkcpConvHeadroom.
+
             if (!receiveOneDatagram(datagram.data, static_cast<uint32_t>(datagram.len), who)) {
                 return;
             }
@@ -1688,13 +1435,12 @@ bool MasterKcpStreamPrivate::receiveOneDatagram(char *wire, uint32_t len, const 
         }
     }
 
-    // wire still has kIkcpConvHeadroom writable bytes before it (the scratch).
     return handleDatagram(wire, len, who);
 }
 
 void MasterKcpStreamPrivate::doAccept()
 {
-    // Same contiguous batch + headroom layout as doReceive.
+
     const size_t recvBufSize = kMaxDatagramSize;
     unique_ptr<char[]> scratch(new (std::nothrow) char[kRecvBatchSize * recvBufSize]);
     if (!scratch) {
@@ -1722,10 +1468,7 @@ void MasterKcpStreamPrivate::doAccept()
             }
             const DatagramPath who = UdpDatagramPath(datagram.addr, datagram.port).toPath();
             if (who.isNull()) {
-                // accept() demuxes a new slave by the datagram's own peer, and a
-                // listening master has no single recorded path to fall back on
-                // (remotePath is only set by connect()). A batch link that
-                // cannot report an address per datagram is unsupported here.
+
                 MasterKcpStreamPrivate::close(true);
                 return;
             }
@@ -1754,12 +1497,9 @@ bool MasterKcpStreamPrivate::acceptOneDatagram(char *wire, uint32_t len, const D
     if (receiver) {
         if (sessionId != 0) {
             if (receiver->sessionId == 0) {
-                // only if the slave was created by accept(path), we had zero id.
-                // if this sessionId is unique in client. we add it to the receiversBySessionId map.
-                // if it is not, say sorry, and disable the multipath feature.
+
                 if (receiversBySessionId.find(sessionId) == receiversBySessionId.end()) {
-                    // only happened in the newly accept(path) connections.
-                    // or remote create new conn with the same path as old, and the old packet is received.
+
                     receiver->sessionId = sessionId;
                     receiversBySessionId[sessionId] = receiver;
                 }
@@ -1770,8 +1510,7 @@ bool MasterKcpStreamPrivate::acceptOneDatagram(char *wire, uint32_t len, const D
                 return true;
             }
         }
-        // wire still has kIkcpConvHeadroom writable bytes before it (the scratch).
-        // remotePath is updated inside handleDatagram for DATA/KEEPALIVE/CREATE_MULTIPATH.
+
         if (!receiver->handleDatagram(wire, len, who)) {
             receiversByHostAndPort.erase(receiver->originalHostAndPort);
             receiversBySessionId.erase(receiver->sessionId);
@@ -1779,11 +1518,11 @@ bool MasterKcpStreamPrivate::acceptOneDatagram(char *wire, uint32_t len, const D
         return true;
     }
 
-    if (sessionId != 0) {  // a multipath packet.
+    if (sessionId != 0) {
         const map<uint32_t, SlaveKcpStreamPrivate *>::iterator it = receiversBySessionId.find(sessionId);
         receiver = (it != receiversBySessionId.end()) ? it->second : nullptr;
         if (!receiver) {
-            // it must be bad packet.
+
             const string &closePacket = makeShutdownPacket(sessionId);
             if (link->sendto(closePacket.data(), closePacket.size(), who) != static_cast<int32_t>(closePacket.size())) {
                 if (error == Socket::NoError) {
@@ -1797,7 +1536,7 @@ bool MasterKcpStreamPrivate::acceptOneDatagram(char *wire, uint32_t len, const D
             }
         } else {
             assert(sessionId == receiver->sessionId);
-            // Same headroom contract as the primary-path handleDatagram call above.
+
             if (!receiver->handleDatagram(wire, len, who)) {
 #ifdef DEBUG_PROTOCOL
                 ngDebug() << "can not handle multipath packet.";
@@ -1809,12 +1548,12 @@ bool MasterKcpStreamPrivate::acceptOneDatagram(char *wire, uint32_t len, const D
         return true;
     }
 
-    if (pendingSlaves.size() < pendingSlaves.capacity()) {  // not full. process new connection.
+    if (pendingSlaves.size() < pendingSlaves.capacity()) {
         unique_ptr<KcpStream> slave(SlaveKcpStreamPrivate::create(this, who));
         SlaveKcpStreamPrivate *d = SlaveKcpStreamPrivate::getPrivateHelper(slave.get());
         d->originalHostAndPort = key;
         d->sessionId = nextSessionId();
-        // First packet of a new slave; wire still sits after the shared recv headroom.
+
         if (d->handleDatagram(wire, len, who)) {
             receiversByHostAndPort[key] = d;
             receiversBySessionId[d->sessionId] = d;
@@ -1890,12 +1629,10 @@ KcpStream *MasterKcpStreamPrivate::accept(const DatagramPath &remote)
         d->originalHostAndPort = key;
         d->updateKcp();
         receiversByHostAndPort[key] = d;
-        // the sessionId is generated in server side. accept() is acually a connect().
-        // receiversBySessionId[d->sessionId] = d;
+
         return slave.release();
     }
 }
-
 
 bool MasterKcpStreamPrivate::connect(const DatagramPath &remote)
 {
@@ -1904,12 +1641,10 @@ bool MasterKcpStreamPrivate::connect(const DatagramPath &remote)
     }
     remotePath = remote;
     state = Socket::ConnectedState;
-    // Start pumping the link immediately: a lazily-started receive loop (first
-    // rawSend) deadlocks the side that receives before it sends.
+
     startReceivingCoroutine();
     return true;
 }
-
 
 int32_t MasterKcpStreamPrivate::rawSend(const char *data, int32_t size)
 {
@@ -1917,7 +1652,6 @@ int32_t MasterKcpStreamPrivate::rawSend(const char *data, int32_t size)
     startReceivingCoroutine();
     return link->sendto(data, size, remotePath);
 }
-
 
 SlaveKcpStreamPrivate::SlaveKcpStreamPrivate(MasterKcpStreamPrivate *parent, const DatagramPath &remote, KcpStream *q)
     : KcpStreamPrivate(q, 0, parent ? static_cast<uint32_t>(parent->kcp->mtu) : kDefaultMtu)
@@ -1927,8 +1661,7 @@ SlaveKcpStreamPrivate::SlaveKcpStreamPrivate(MasterKcpStreamPrivate *parent, con
     state = Socket::ConnectedState;
     if (parent) {
         protocolVersion = parent->protocolVersion;
-        // Snapshot, same as MTU: later setTunerEnabled() on the master
-        // does not reach slaves already accepted.
+
         tunerEnabled = parent->tunerEnabled;
         if (!tunerEnabled && kcp) {
             ikcp_nodelay(kcp, -1, -1, 0, -1);
@@ -1975,12 +1708,9 @@ bool SlaveKcpStreamPrivate::isValid() const
     return state == Socket::ConnectedState && parent;
 }
 
-
 bool SlaveKcpStreamPrivate::close(bool force)
 {
-    // if `force` is true, must not block. it is called by doUpdate()
-    // Cleanup below is idempotent (guarded by parent). Always run it — do not
-    // return after flipping to Unconnected without removeSlave/killall.
+
     if (state == Socket::ConnectedState) {
         state = Socket::UnconnectedState;
         if (!force && error == Socket::NoError) {
@@ -2003,7 +1733,7 @@ bool SlaveKcpStreamPrivate::close(bool force)
         parent->removeSlave(sessionId);
         parent = nullptr;
     }
-    // await all pending recv()/send()
+
     receivingQueueNotEmpty.set();
     sendingQueueEmpty.set();
     sendingQueueNotFull.set();
@@ -2030,12 +1760,10 @@ KcpStream *SlaveKcpStreamPrivate::accept(const DatagramPath &)
     return nullptr;
 }
 
-
 bool SlaveKcpStreamPrivate::connect(const DatagramPath &)
 {
     return false;
 }
-
 
 int32_t SlaveKcpStreamPrivate::rawSend(const char *data, int32_t size)
 {
@@ -2051,7 +1779,6 @@ KcpStream::KcpStream(shared_ptr<DatagramLink> link, uint32_t sessionId)
     : d_ptr(new MasterKcpStreamPrivate(link, this, sessionId))
 {
 }
-
 
 KcpStream::KcpStream(KcpStreamPrivate *parent, const DatagramPath &remote)
     : d_ptr(new SlaveKcpStreamPrivate(static_cast<MasterKcpStreamPrivate *>(parent), remote, this))
@@ -2074,8 +1801,7 @@ void KcpStream::setPacketSize(uint32_t udpPacketSize)
         return;
     }
     if (ikcp_setmtu(d->kcp, static_cast<int>(udpPacketSize)) == 0) {
-        // waitsnd == 0 above means no segment is in flight, so re-classing the
-        // pool (which drains it) cannot strand a live segment.
+
         d->segmentPool.setClassSize(sizeof(IKCPSEG) + d->kcp->mss);
         d->recalculateMemoryCap();
         d->applyExternalReceiveWindow();
@@ -2197,7 +1923,6 @@ int32_t KcpStream::peek(char *data, int32_t size)
     NG_D(KcpStream);
     return d->peek(data, size);
 }
-
 
 int32_t KcpStream::recv(char *data, int32_t size)
 {
@@ -2335,17 +2060,14 @@ bool KcpStream::setSendBudgetSegs(uint32_t segs)
         if (d->tunerEnabled) {
             return false;
         }
-        // 0 is allowed: external budget exhausted → snd_wnd=0, stop pulling new
-        // segments into snd_buf. Do not floor to 8 — that keeps emitting while the
-        // path is full.
+
         if (segs > 0xFFFFu) {
             segs = 0xFFFFu;
         }
         d->sendBudgetSegs = segs;
         d->applySendWindow();
     }
-    // Wake / block send() waiters: applySendWindow alone does not touch
-    // sendingQueueNotFull (0 → clear; >0 → maybe set).
+
     d->updateStatus();
     return true;
 }
@@ -2356,14 +2078,13 @@ bool KcpStream::plaintextLooksCritical(const char *data, int32_t size)
         return false;
     }
     const uint8_t t = static_cast<uint8_t>(data[0]);
-    // CLOSE / KEEPALIVE tear down or probe the session; ACK must not stall
-    // behind a single lossy path.
+
     if (t == static_cast<uint8_t>(PACKET_TYPE_CLOSE)
             || t == static_cast<uint8_t>(PACKET_TYPE_KEEPALIVE)
             || t == PACKET_TYPE_KCP_ACK) {
         return true;
     }
-    // Legacy DATA (0x01) still carries a full ikcp segment; cmd sits at offset 5.
+
     if (t == static_cast<uint8_t>(PACKET_TYPE_UNCOMPRESSED_DATA) && size >= 6) {
         const uint8_t cmd = static_cast<uint8_t>(data[5]);
         if (cmd == PACKET_TYPE_KCP_ACK) {
@@ -2397,7 +2118,6 @@ bool KcpStream::connect(const DatagramPath &remote)
     return d->connect(remote);
 }
 
-
 bool KcpStream::markBound()
 {
     NG_D(KcpStream);
@@ -2425,12 +2145,11 @@ public:
     }
 
     shared_ptr<DatagramLink> link;
-    shared_ptr<UdpDatagramLink> udp;  // may be null for non-UDP DatagramLink
+    shared_ptr<UdpDatagramLink> udp;
     shared_ptr<KcpStream> stream;
-    // Optional per-socket filter, invoked from KcpSocket::filter() (which the UDP link
-    // filter forwards to). Lets Qt-binding code install a filter without subclassing.
+
     function<bool(char *, int32_t *, HostAddress *, uint16_t *)> filterCallback;
-    // True when this KcpSocket installed the UDP recv filter (owns the link lifetime).
+
     bool ownsFilter = false;
 };
 
@@ -2483,9 +2202,7 @@ KcpSocket::KcpSocket(shared_ptr<Socket> rawSocket)
 KcpSocket::KcpSocket(shared_ptr<KcpStream> stream)
     : d_ptr(new KcpSocketPrivate(stream->link(), dynamic_pointer_cast<UdpDatagramLink>(stream->link()), stream))
 {
-    // Do not install a recv filter here. Accepted slave streams share the master's
-    // UdpDatagramLink; installing would replace the listener's filter and leave a
-    // dangling KcpSocket* after the accepted socket is destroyed (Master doAccept crash).
+
 }
 
 KcpSocket *wrapKcpStreamAsSocket(shared_ptr<KcpStream> stream)
