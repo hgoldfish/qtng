@@ -92,6 +92,7 @@ static constexpr uint64_t kDefaultSendBufferLimit = 16ull * 1024ull * 1024ull;  
 static constexpr uint32_t kInitialSendBudgetSegs = 256;                          // former Internet waterLine
 static constexpr uint32_t kSegOverheadBytes = 72;                                // ikcp overhead + path framing budget
 static constexpr size_t kReorderSampleCap = 32;
+static constexpr uint32_t kExternalRecvWndSegs = 16384;  // capped by memoryCapSegs (~11.8k at 16 MiB)
 
 // Datagrams drained per batched link->recvfrom() call. One kMaxDatagramSize
 // (64 KiB) slice per slot in a single scratch block, so a MasterKcpStreamPrivate
@@ -350,6 +351,7 @@ public:
 public:
     void applyFixedPolicy(uint32_t mtu);
     void recalculateMemoryCap();
+    void applyExternalReceiveWindow();
     void applySendWindow();
     void runTuner(uint64_t now);
     KcpStreamStats snapshotStats() const;
@@ -492,7 +494,14 @@ SlaveKcpStreamPrivate *SlaveKcpStreamPrivate::getPrivateHelper(KcpStream *s)
     return static_cast<SlaveKcpStreamPrivate *>(s->d_ptr);
 }
 
-int kcp_callback(const char *buf, int len, ikcpcb *, void *user)
+#ifdef DEBUG_PROTOCOL
+void kcp_writelog(const char *log, struct IKCPCB *, void *)
+{
+    ngDebug() << "[kcp] " << log;
+}
+#endif
+
+int kcp_callback(const char *buf, int len, ikcpcb *kcp, void *user)
 {
     KcpStreamPrivate *p = static_cast<KcpStreamPrivate *>(user);
     if (!p || !buf || len > 65535) {
@@ -514,6 +523,9 @@ int kcp_callback(const char *buf, int len, ikcpcb *, void *user)
         const string &packet = p->makeDataPacket(buf, len);
         expectedBytes = static_cast<int32_t>(packet.size());
         sentBytes = p->rawSend(packet.data(), packet.size());
+    }
+    if (sentBytes == DatagramLink::WouldBlock) {
+        return IKCP_OUTPUT_WOULDBLOCK;
     }
     // Incomplete send (0 / -1 / short write) = link dead. Callers that want
     // UDP-style drop-on-full must still return `size` so we do not tear down.
@@ -552,6 +564,10 @@ KcpStreamPrivate::KcpStreamPrivate(KcpStream *q, uint32_t sessionId, uint32_t mt
 {
     kcp = ikcp_create(0, this);
     ikcp_setoutput(kcp, kcp_callback);
+#ifdef DEBUG_PROTOCOL
+    kcp->logmask = IKCP_LOG_IN_ACK | IKCP_LOG_OUT_ACK;
+    kcp->writelog = kcp_writelog;
+#endif
     ikcp_set_segment_allocator(kcp, &segmentPool, KcpSegmentPool::allocThunk, KcpSegmentPool::freeThunk);
     sendingQueueEmpty.set();
     sendingQueueNotFull.set();
@@ -577,7 +593,8 @@ void KcpStreamPrivate::applyFixedPolicy(uint32_t mtu)
     // healthy connection.
     const uint32_t clampedMtu = max(mtu, 50u);
     // resend=0 disables fast retransmit. Tuner-on keeps the default (16, then
-    // Tuner adapts). Tuner-off (SLOW multipath) forces 0: reorder is not loss.
+    // Tuner adapts). A later setTunerEnabled(false) switches to resend=10 with
+    // an unlimited fastlimit; slaves of a tuner-off master use 0.
     const int resend = tunerEnabled ? 16 : 0;
     ikcp_nodelay(kcp, /*nodelay=*/1, /*interval=*/10, /*resend=*/resend, /*nc=*/1);
     if (!tunerEnabled) {
@@ -589,7 +606,7 @@ void KcpStreamPrivate::applyFixedPolicy(uint32_t mtu)
     // are exactly sizeof(IKCPSEG) + mss.
     segmentPool.setClassSize(sizeof(IKCPSEG) + kcp->mss);
     kcp->rx_minrto = 30;
-    kcp->dead_link = 10;
+    kcp->dead_link = 1000;
     recalculateMemoryCap();
     applySendWindow();
 }
@@ -611,6 +628,22 @@ void KcpStreamPrivate::recalculateMemoryCap()
     memoryCapSegs = static_cast<uint32_t>(segs);
 }
 
+void KcpStreamPrivate::applyExternalReceiveWindow()
+{
+    // runTuner is the only thing that grows rcv_wnd, and it never runs with the
+    // tuner off, so external-budget (multipath) streams would stay at the fixed
+    // 1024. On a lossy long-RTT aggregate the receive window must span RTT plus
+    // the RTO stall of a hole; 1024 segments caps that at roughly 15 Mbit/s.
+    if (tunerEnabled) {
+        return;
+    }
+    const uint32_t target = max<uint32_t>(1024u, min<uint32_t>(memoryCapSegs, kExternalRecvWndSegs));
+    if (kcp->rcv_wnd < target) {
+        ikcp_wndsize(kcp, 0, static_cast<int>(target));
+        kcp->probe |= IKCP_ASK_TELL;
+    }
+}
+
 void KcpStreamPrivate::applySendWindow()
 {
     // App backpressure (updateStatus) and ikcp flight share the same limit:
@@ -621,8 +654,22 @@ void KcpStreamPrivate::applySendWindow()
     // Loss does not subtract from this: the budget itself is the only window
     // signal, and it is sized from the bandwidth estimate rather than from the
     // loss rate (see KcpTuner and stepKcpSendBudgetBbr).
-    const uint32_t sndTarget = min<uint32_t>({0xFFFFu, sendBudgetSegs, memoryCapSegs,
-                                              max<uint32_t>(static_cast<uint32_t>(kcp->rmt_wnd), 8u)});
+    //
+    // External budget (tuner off) counts segments actually in flight, but ikcp's
+    // window is the sequence span snd_nxt - snd_una. Segments selectively acked
+    // behind a lost one keep occupying that span until the hole is repaired (an
+    // RTO later on lossy multipath), so they are added back; otherwise every hole
+    // shrinks the usable window and the stream stalls on it.
+    uint64_t budget = sendBudgetSegs;
+    if (!tunerEnabled && budget > 0) {
+        const uint32_t span = kcp->snd_nxt - kcp->snd_una;
+        const uint32_t outstanding = static_cast<uint32_t>(kcp->nsnd_buf);
+        if (span > outstanding) {
+            budget += span - outstanding;
+        }
+    }
+    const uint32_t sndTarget = static_cast<uint32_t>(min<uint64_t>(
+            {0xFFFFu, budget, memoryCapSegs, max<uint64_t>(static_cast<uint32_t>(kcp->rmt_wnd), 8u)}));
     if (kcp->snd_wnd == sndTarget) {
         return;
     }
@@ -1234,6 +1281,8 @@ void KcpStreamPrivate::doUpdate()
         {
             ScopedLock<RLock> l(kcpLock);
 
+            // Acks since the last refresh may have filled holes or grown them.
+            applySendWindow();
             ikcp_update(kcp, current);  // flush → kcp_callback (must not close under lock)
             needForceClose = pendingForceClose;
             pendingForceClose = false;
@@ -1241,6 +1290,9 @@ void KcpStreamPrivate::doUpdate()
                 error = Socket::SocketTimeoutError;
                 errorString = "KcpStream dead link.";
                 needForceClose = true;
+#ifdef DEBUG_PROTOCOL
+                ngDebug() << "kcp stream dead.";
+#endif
             } else if (!needForceClose) {
                 runTuner(now);
             }
@@ -1881,6 +1933,8 @@ SlaveKcpStreamPrivate::SlaveKcpStreamPrivate(MasterKcpStreamPrivate *parent, con
         if (!tunerEnabled && kcp) {
             ikcp_nodelay(kcp, -1, -1, 0, -1);
             tuner.lastFastResend = 0;
+            kcp->reo_gate = 1;
+            applyExternalReceiveWindow();
         }
     }
 }
@@ -2024,6 +2078,7 @@ void KcpStream::setPacketSize(uint32_t udpPacketSize)
         // pool (which drains it) cannot strand a live segment.
         d->segmentPool.setClassSize(sizeof(IKCPSEG) + d->kcp->mss);
         d->recalculateMemoryCap();
+        d->applyExternalReceiveWindow();
         d->applySendWindow();
     }
 }
@@ -2043,6 +2098,7 @@ void KcpStream::setSendBufferLimit(uint64_t bytes)
     ScopedLock<RLock> l(d->kcpLock);
     d->sendBufferLimitBytes = bytes;
     d->recalculateMemoryCap();
+    d->applyExternalReceiveWindow();
     d->sendBudgetSegs = min(d->sendBudgetSegs, d->memoryCapSegs);
     d->applySendWindow();
 }
@@ -2254,9 +2310,13 @@ void KcpStream::setTunerEnabled(bool enabled)
     if (enabled) {
         ikcp_nodelay(d->kcp, -1, -1, 16, -1);
         d->tuner.lastFastResend = 16;
+        d->kcp->reo_gate = 0;
     } else {
-        ikcp_nodelay(d->kcp, -1, -1, 0, -1);
+        ikcp_nodelay(d->kcp, -1, -1, 10, -1);
         d->tuner.lastFastResend = 0;
+        d->kcp->fastlimit = -1;
+        d->kcp->reo_gate = 1;
+        d->applyExternalReceiveWindow();
     }
 }
 

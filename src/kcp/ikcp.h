@@ -280,6 +280,7 @@ struct IKCPSEG
 	IUINT32 fastack;
 	IUINT32 xmit;
 	IUINT32 first_fastack_ts;	// kcp->current when fastack first became non-zero
+	IUINT32 hole_ts;			// like first_fastack_ts, but never reset by a resend
 	char data[1];
 };
 
@@ -301,6 +302,15 @@ struct IKCPCB
 	IUINT32 reorder_us_max;		// max reorder delay (us) in the current sample window
 	IUINT32 reorder_samples;	// samples contributing to reorder_us_max
 	IUINT32 sent_segs;			// cumulative segments first-sent (for loss-rate diffs)
+	// Time-gated fast retransmit (multipath). When reo_gate != 0, a segment is
+	// fast-resent only after its hole has outlived reo_wnd ms since a later
+	// segment was first acked; reo_wnd tracks observed reorder (see ikcp.c).
+	IUINT32 reo_gate, reo_wnd;
+	// Set by ikcp_flush when output returned IKCP_OUTPUT_WOULDBLOCK; cleared at
+	// the start of the next flush. While set, ikcp_check ignores segments that
+	// are already due, otherwise the caller would spin on them.
+	IUINT32 out_blocked;
+	IUINT32 xmit_blocked;		// cumulative outputs refused with IKCP_OUTPUT_WOULDBLOCK
 	IUINT32 nrcv_buf, nsnd_buf;
 	IUINT32 nrcv_que, nsnd_que;
 	IUINT32 nodelay, updated;
@@ -333,6 +343,11 @@ struct IKCPCB
 
 
 typedef struct IKCPCB ikcpcb;
+
+// Output callback result: nothing was sent, the link has no room right now.
+// ikcp_flush rolls the segments of that buffer back to their pre-send state
+// (no xmit, no RTO backoff) and stops pushing data until the next flush.
+#define IKCP_OUTPUT_WOULDBLOCK	(-2)
 
 #define IKCP_LOG_OUTPUT			1
 #define IKCP_LOG_INPUT			2

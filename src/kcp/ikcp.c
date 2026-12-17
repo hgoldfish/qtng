@@ -303,6 +303,10 @@ ikcpcb* ikcp_create(IUINT32 conv, void *user)
 	kcp->reorder_us_max = 0;
 	kcp->reorder_samples = 0;
 	kcp->sent_segs = 0;
+	kcp->reo_gate = 0;
+	kcp->reo_wnd = 0;
+	kcp->out_blocked = 0;
+	kcp->xmit_blocked = 0;
 	kcp->dead_link = IKCP_DEADLINK;
 	kcp->output = NULL;
 	kcp->writelog = NULL;
@@ -595,6 +599,53 @@ static void ikcp_shrink_buf(ikcpcb *kcp)
 	}
 }
 
+// Reorder window for the time-gated fast retransmit, in ms. Floor keeps a
+// single-path stream close to classic fast retransmit; the srtt cap leaves
+// anything slower to the RTO.
+static IUINT32 ikcp_reo_wnd(const ikcpcb *kcp)
+{
+	IUINT32 lo = _imax_(2 * kcp->interval, (IUINT32)kcp->rx_srtt / 8);
+	IUINT32 hi = _imax_(lo, (IUINT32)kcp->rx_srtt);
+	return _ibound_(lo, kcp->reo_wnd, hi);
+}
+
+// Upper-quantile tracker: rises fast (1/4) toward longer holes, decays slowly
+// (1/32). A sample is how long a hole lasted after a later segment was acked,
+// for a segment whose first copy did arrive: either never resent (genuine
+// reorder) or resent and then acked by the original's timestamp (spurious
+// resend). The second kind is what pushes the window up; without it the gate
+// would only ever see holes shorter than itself and shrink forever.
+static void ikcp_reo_sample(ikcpcb *kcp, const IKCPSEG *seg)
+{
+	IUINT32 d;
+	if (!kcp->reo_gate || seg->hole_ts == 0) return;
+	if (_itimediff(kcp->current, seg->hole_ts) <= 0) return;
+	d = (IUINT32)_itimediff(kcp->current, seg->hole_ts);
+	if (d > kcp->reo_wnd) {
+		kcp->reo_wnd += (d - kcp->reo_wnd + 3) / 4;
+	} else {
+		kcp->reo_wnd -= (kcp->reo_wnd - d) / 32;
+	}
+	if (kcp->rx_srtt > 0 && kcp->reo_wnd > (IUINT32)kcp->rx_srtt) {
+		kcp->reo_wnd = (IUINT32)kcp->rx_srtt;
+	}
+}
+
+// Multipath reorders by the RTT spread between paths (tens of ms), during
+// which hundreds of later segments get acked, so a fastack count alone flags
+// nearly every segment on the slower path. The hole must also outlive the
+// reorder window; a resent segment additionally waits a full srtt + window
+// since its last send, since acks of segments sent before the resend say
+// nothing about the resend itself.
+static int ikcp_fast_gate_open(const ikcpcb *kcp, const IKCPSEG *seg, IUINT32 reo)
+{
+	if (!kcp->reo_gate) return 1;
+	if (seg->hole_ts == 0) return 0;
+	if (_itimediff(kcp->current, seg->hole_ts) < (IINT32)reo) return 0;
+	if (seg->xmit >= 2 && _itimediff(kcp->current, seg->ts) < kcp->rx_srtt + (IINT32)reo) return 0;
+	return 1;
+}
+
 static void ikcp_note_seg_retired(ikcpcb *kcp, const IKCPSEG *seg)
 {
 	if (seg->xmit >= 2) {
@@ -612,7 +663,7 @@ static void ikcp_note_seg_retired(ikcpcb *kcp, const IKCPSEG *seg)
 	}
 }
 
-static void ikcp_parse_ack(ikcpcb *kcp, IUINT32 sn)
+static void ikcp_parse_ack(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
 {
 	struct IQUEUEHEAD *p, *next;
 
@@ -623,6 +674,11 @@ static void ikcp_parse_ack(ikcpcb *kcp, IUINT32 sn)
 		IKCPSEG *seg = iqueue_entry(p, IKCPSEG, node);
 		next = p->next;
 		if (sn == seg->sn) {
+			// ts echoes the copy that arrived; older than seg->ts means an
+			// earlier copy made it and the resend was unnecessary.
+			if (seg->xmit == 1 || _itimediff(ts, seg->ts) < 0) {
+				ikcp_reo_sample(kcp, seg);
+			}
 			iqueue_del(p);
 			ikcp_note_seg_retired(kcp, seg);
 			ikcp_segment_delete(kcp, seg);
@@ -670,11 +726,17 @@ static void ikcp_parse_fastack(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
 			if (seg->fastack == 0) {
 				seg->first_fastack_ts = kcp->current;
 			}
+			if (seg->hole_ts == 0) {
+				seg->hole_ts = kcp->current;
+			}
 			seg->fastack++;
 		#else
 			if (_itimediff(ts, seg->ts) >= 0) {
 				if (seg->fastack == 0) {
 					seg->first_fastack_ts = kcp->current;
+				}
+				if (seg->hole_ts == 0) {
+					seg->hole_ts = kcp->current;
 				}
 				seg->fastack++;
 			}
@@ -846,10 +908,14 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		ikcp_shrink_buf(kcp);
 
 		if (cmd == IKCP_CMD_ACK) {
-			if (_itimediff(kcp->current, ts) >= 0) {
+			// 迟到的冗余 ACK 副本（sn 早已确认、sn < snd_una）带的是几秒前的老 ts，
+			// 用它更新 srtt 会把 rtt/rto 顶到秒级。只在 sn 属于真实在途窗口
+			// [snd_una, snd_nxt) 时才采样；parse_ack 仍按原样丢弃越界 sn。
+			if (_itimediff(sn, kcp->snd_una) >= 0 && _itimediff(sn, kcp->snd_nxt) < 0
+					&& _itimediff(kcp->current, ts) >= 0) {
 				ikcp_update_ack(kcp, _itimediff(kcp->current, ts));
 			}
-			ikcp_parse_ack(kcp, sn);
+			ikcp_parse_ack(kcp, sn, ts);
 			ikcp_shrink_buf(kcp);
 			if (flag == 0) {
 				flag = 1;
@@ -870,9 +936,9 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 			}
 			if (ikcp_canlog(kcp, IKCP_LOG_IN_ACK)) {
 				ikcp_log(kcp, IKCP_LOG_IN_ACK, 
-					"input ack: sn=%lu rtt=%ld rto=%ld", (unsigned long)sn, 
+					"input ack: sn=%lu rtt=%ld rto=%ld reo=%lu", (unsigned long)sn, 
 					(long)_itimediff(kcp->current, ts),
-					(long)kcp->rx_rto);
+					(long)kcp->rx_rto, (unsigned long)ikcp_reo_wnd(kcp));
 			}
 		}
 		else if (cmd == IKCP_CMD_PUSH) {
@@ -986,6 +1052,51 @@ static int ikcp_wnd_unused(const ikcpcb *kcp)
 
 
 //---------------------------------------------------------------------
+// flush bookkeeping for IKCP_OUTPUT_WOULDBLOCK
+//---------------------------------------------------------------------
+#define IKCP_SENT_FIRST		0
+#define IKCP_SENT_RTO		1
+#define IKCP_SENT_FAST		2
+// Segments that may share one output buffer; a full table forces an output.
+#define IKCP_PENDING_MAX	64
+
+typedef struct IKCPPENDING {
+	IKCPSEG *seg;
+	IUINT32 xmit, resendts, rto, fastack, ts;
+	int kind;
+} IKCPPENDING;
+
+static void ikcp_pending_rollback(ikcpcb *kcp, const IKCPPENDING *pend)
+{
+	IKCPSEG *seg = pend->seg;
+	seg->xmit = pend->xmit;
+	seg->resendts = pend->resendts;
+	seg->rto = pend->rto;
+	seg->fastack = pend->fastack;
+	seg->ts = pend->ts;
+	if (pend->kind == IKCP_SENT_FIRST) kcp->sent_segs--;
+	else if (pend->kind == IKCP_SENT_RTO) kcp->xmit--;
+	else kcp->xmit_fast--;
+}
+
+// Outputs the buffer; on IKCP_OUTPUT_WOULDBLOCK rolls back every segment in
+// it. Returns non-zero when the link refused the buffer.
+static int ikcp_output_pending(ikcpcb *kcp, const char *buffer, int size,
+	IKCPPENDING *pend, int *npend)
+{
+	int i, blocked;
+	blocked = (ikcp_output(kcp, buffer, size) == IKCP_OUTPUT_WOULDBLOCK);
+	if (blocked) {
+		for (i = 0; i < *npend; i++) ikcp_pending_rollback(kcp, &pend[i]);
+		kcp->out_blocked = 1;
+		kcp->xmit_blocked++;
+	}
+	*npend = 0;
+	return blocked;
+}
+
+
+//---------------------------------------------------------------------
 // ikcp_flush
 //---------------------------------------------------------------------
 void ikcp_flush(ikcpcb *kcp)
@@ -995,14 +1106,19 @@ void ikcp_flush(ikcpcb *kcp)
 	char *ptr = buffer;
 	int count, size, i;
 	IUINT32 resent, cwnd;
-	IUINT32 rtomin;
+	IUINT32 rtomin, reo;
 	struct IQUEUEHEAD *p;
 	int change = 0;
 	int lost = 0;
+	int blocked = 0;
+	int npend = 0;
+	IKCPPENDING pend[IKCP_PENDING_MAX];
 	IKCPSEG seg;
 
 	// 'ikcp_update' haven't been called. 
 	if (kcp->updated == 0) return;
+
+	kcp->out_blocked = 0;
 
 	seg.conv = kcp->conv;
 	seg.cmd = IKCP_CMD_ACK;
@@ -1098,16 +1214,26 @@ void ikcp_flush(ikcpcb *kcp)
 		newseg->fastack = 0;
 		newseg->xmit = 0;
 		newseg->first_fastack_ts = 0;
+		newseg->hole_ts = 0;
 	}
 
 	// calculate resent
 	resent = (kcp->fastresend > 0)? (IUINT32)kcp->fastresend : 0xffffffff;
 	rtomin = (kcp->nodelay == 0)? (kcp->rx_rto >> 3) : 0;
+	reo = kcp->reo_gate ? ikcp_reo_wnd(kcp) : 0;
 
 	// flush data segments
 	for (p = kcp->snd_buf.next; p != &kcp->snd_buf; p = p->next) {
 		IKCPSEG *segment = iqueue_entry(p, IKCPSEG, node);
+		IKCPPENDING cur;
 		int needsend = 0;
+		cur.seg = segment;
+		cur.xmit = segment->xmit;
+		cur.resendts = segment->resendts;
+		cur.rto = segment->rto;
+		cur.fastack = segment->fastack;
+		cur.ts = segment->ts;
+		cur.kind = IKCP_SENT_FIRST;
 		if (segment->xmit == 0) {
 			needsend = 1;
 			segment->xmit++;
@@ -1117,6 +1243,7 @@ void ikcp_flush(ikcpcb *kcp)
 		}
 		else if (_itimediff(current, segment->resendts) >= 0) {
 			needsend = 1;
+			cur.kind = IKCP_SENT_RTO;
 			segment->xmit++;
 			kcp->xmit++;
 			if (kcp->nodelay == 0) {
@@ -1129,10 +1256,11 @@ void ikcp_flush(ikcpcb *kcp)
 			segment->resendts = current + segment->rto;
 			lost = 1;
 		}
-		else if (segment->fastack >= resent) {
+		else if (segment->fastack >= resent && ikcp_fast_gate_open(kcp, segment, reo)) {
 			if ((int)segment->xmit <= kcp->fastlimit || 
 				kcp->fastlimit <= 0) {
 				needsend = 1;
+				cur.kind = IKCP_SENT_FAST;
 				segment->xmit++;
 				kcp->xmit_fast++;
 				segment->fastack = 0;
@@ -1150,9 +1278,15 @@ void ikcp_flush(ikcpcb *kcp)
 			size = (int)(ptr - buffer);
 			need = IKCP_OVERHEAD + segment->len;
 
-			if (size + need > (int)kcp->mtu) {
-				ikcp_output(kcp, buffer, size);
+			if (size + need > (int)kcp->mtu || npend == IKCP_PENDING_MAX) {
+				blocked = ikcp_output_pending(kcp, buffer, size, pend, &npend);
 				ptr = buffer;
+				if (blocked) {
+					// The link is full: this segment and everything after it
+					// wait for the next flush untouched.
+					ikcp_pending_rollback(kcp, &cur);
+					break;
+				}
 			}
 
 			ptr = ikcp_encode_seg(ptr, segment);
@@ -1161,6 +1295,7 @@ void ikcp_flush(ikcpcb *kcp)
 				memcpy(ptr, segment->data, segment->len);
 				ptr += segment->len;
 			}
+			pend[npend++] = cur;
 
 			if (segment->xmit >= kcp->dead_link) {
 				kcp->state = (IUINT32)-1;
@@ -1171,7 +1306,7 @@ void ikcp_flush(ikcpcb *kcp)
 	// flash remain segments
 	size = (int)(ptr - buffer);
 	if (size > 0) {
-		ikcp_output(kcp, buffer, size);
+		ikcp_output_pending(kcp, buffer, size, pend, &npend);
 	}
 
 	// update ssthresh
@@ -1263,6 +1398,14 @@ IUINT32 ikcp_check(const ikcpcb *kcp, IUINT32 current)
 	}
 
 	tm_flush = _itimediff(ts_flush, current);
+
+	// Segments left behind by a refused output are due already; retry them on
+	// the flush cadence instead of asking to be called again immediately.
+	if (kcp->out_blocked) {
+		minimal = (IUINT32)tm_flush;
+		if (minimal >= kcp->interval) minimal = kcp->interval;
+		return current + minimal;
+	}
 
 	for (p = kcp->snd_buf.next; p != &kcp->snd_buf; p = p->next) {
 		const IKCPSEG *seg = iqueue_entry(p, const IKCPSEG, node);
