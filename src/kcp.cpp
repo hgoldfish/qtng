@@ -522,6 +522,9 @@ int kcp_callback(const char *buf, int len, ikcpcb *kcp, void *user)
         expectedBytes = static_cast<int32_t>(packet.size());
         sentBytes = p->rawSend(packet.data(), packet.size());
     }
+    if (sentBytes == DatagramLink::WouldBlock) {
+        return IKCP_OUTPUT_WOULDBLOCK;
+    }
     // Incomplete send (0 / -1 / short write) = link dead. Callers that want
     // UDP-style drop-on-full must still return `size` so we do not tear down.
     if (sentBytes != expectedBytes) {
@@ -588,7 +591,8 @@ void KcpStreamPrivate::applyFixedPolicy(uint32_t mtu)
     // healthy connection.
     const uint32_t clampedMtu = max(mtu, 50u);
     // resend=0 disables fast retransmit. Tuner-on keeps the default (16, then
-    // Tuner adapts). Tuner-off (SLOW multipath) forces 0: reorder is not loss.
+    // Tuner adapts). A later setTunerEnabled(false) switches to resend=10 with
+    // an unlimited fastlimit; slaves of a tuner-off master use 0.
     const int resend = tunerEnabled ? 16 : 0;
     ikcp_nodelay(kcp, /*nodelay=*/1, /*interval=*/10, /*resend=*/resend, /*nc=*/1);
     if (!tunerEnabled) {

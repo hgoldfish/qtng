@@ -305,6 +305,8 @@ ikcpcb* ikcp_create(IUINT32 conv, void *user)
 	kcp->sent_segs = 0;
 	kcp->reo_gate = 0;
 	kcp->reo_wnd = 0;
+	kcp->out_blocked = 0;
+	kcp->xmit_blocked = 0;
 	kcp->dead_link = IKCP_DEADLINK;
 	kcp->output = NULL;
 	kcp->writelog = NULL;
@@ -1050,6 +1052,51 @@ static int ikcp_wnd_unused(const ikcpcb *kcp)
 
 
 //---------------------------------------------------------------------
+// flush bookkeeping for IKCP_OUTPUT_WOULDBLOCK
+//---------------------------------------------------------------------
+#define IKCP_SENT_FIRST		0
+#define IKCP_SENT_RTO		1
+#define IKCP_SENT_FAST		2
+// Segments that may share one output buffer; a full table forces an output.
+#define IKCP_PENDING_MAX	64
+
+typedef struct IKCPPENDING {
+	IKCPSEG *seg;
+	IUINT32 xmit, resendts, rto, fastack, ts;
+	int kind;
+} IKCPPENDING;
+
+static void ikcp_pending_rollback(ikcpcb *kcp, const IKCPPENDING *pend)
+{
+	IKCPSEG *seg = pend->seg;
+	seg->xmit = pend->xmit;
+	seg->resendts = pend->resendts;
+	seg->rto = pend->rto;
+	seg->fastack = pend->fastack;
+	seg->ts = pend->ts;
+	if (pend->kind == IKCP_SENT_FIRST) kcp->sent_segs--;
+	else if (pend->kind == IKCP_SENT_RTO) kcp->xmit--;
+	else kcp->xmit_fast--;
+}
+
+// Outputs the buffer; on IKCP_OUTPUT_WOULDBLOCK rolls back every segment in
+// it. Returns non-zero when the link refused the buffer.
+static int ikcp_output_pending(ikcpcb *kcp, const char *buffer, int size,
+	IKCPPENDING *pend, int *npend)
+{
+	int i, blocked;
+	blocked = (ikcp_output(kcp, buffer, size) == IKCP_OUTPUT_WOULDBLOCK);
+	if (blocked) {
+		for (i = 0; i < *npend; i++) ikcp_pending_rollback(kcp, &pend[i]);
+		kcp->out_blocked = 1;
+		kcp->xmit_blocked++;
+	}
+	*npend = 0;
+	return blocked;
+}
+
+
+//---------------------------------------------------------------------
 // ikcp_flush
 //---------------------------------------------------------------------
 void ikcp_flush(ikcpcb *kcp)
@@ -1063,10 +1110,15 @@ void ikcp_flush(ikcpcb *kcp)
 	struct IQUEUEHEAD *p;
 	int change = 0;
 	int lost = 0;
+	int blocked = 0;
+	int npend = 0;
+	IKCPPENDING pend[IKCP_PENDING_MAX];
 	IKCPSEG seg;
 
 	// 'ikcp_update' haven't been called. 
 	if (kcp->updated == 0) return;
+
+	kcp->out_blocked = 0;
 
 	seg.conv = kcp->conv;
 	seg.cmd = IKCP_CMD_ACK;
@@ -1173,7 +1225,15 @@ void ikcp_flush(ikcpcb *kcp)
 	// flush data segments
 	for (p = kcp->snd_buf.next; p != &kcp->snd_buf; p = p->next) {
 		IKCPSEG *segment = iqueue_entry(p, IKCPSEG, node);
+		IKCPPENDING cur;
 		int needsend = 0;
+		cur.seg = segment;
+		cur.xmit = segment->xmit;
+		cur.resendts = segment->resendts;
+		cur.rto = segment->rto;
+		cur.fastack = segment->fastack;
+		cur.ts = segment->ts;
+		cur.kind = IKCP_SENT_FIRST;
 		if (segment->xmit == 0) {
 			needsend = 1;
 			segment->xmit++;
@@ -1183,6 +1243,7 @@ void ikcp_flush(ikcpcb *kcp)
 		}
 		else if (_itimediff(current, segment->resendts) >= 0) {
 			needsend = 1;
+			cur.kind = IKCP_SENT_RTO;
 			segment->xmit++;
 			kcp->xmit++;
 			if (kcp->nodelay == 0) {
@@ -1199,6 +1260,7 @@ void ikcp_flush(ikcpcb *kcp)
 			if ((int)segment->xmit <= kcp->fastlimit || 
 				kcp->fastlimit <= 0) {
 				needsend = 1;
+				cur.kind = IKCP_SENT_FAST;
 				segment->xmit++;
 				kcp->xmit_fast++;
 				segment->fastack = 0;
@@ -1216,9 +1278,15 @@ void ikcp_flush(ikcpcb *kcp)
 			size = (int)(ptr - buffer);
 			need = IKCP_OVERHEAD + segment->len;
 
-			if (size + need > (int)kcp->mtu) {
-				ikcp_output(kcp, buffer, size);
+			if (size + need > (int)kcp->mtu || npend == IKCP_PENDING_MAX) {
+				blocked = ikcp_output_pending(kcp, buffer, size, pend, &npend);
 				ptr = buffer;
+				if (blocked) {
+					// The link is full: this segment and everything after it
+					// wait for the next flush untouched.
+					ikcp_pending_rollback(kcp, &cur);
+					break;
+				}
 			}
 
 			ptr = ikcp_encode_seg(ptr, segment);
@@ -1227,6 +1295,7 @@ void ikcp_flush(ikcpcb *kcp)
 				memcpy(ptr, segment->data, segment->len);
 				ptr += segment->len;
 			}
+			pend[npend++] = cur;
 
 			if (segment->xmit >= kcp->dead_link) {
 				kcp->state = (IUINT32)-1;
@@ -1237,7 +1306,7 @@ void ikcp_flush(ikcpcb *kcp)
 	// flash remain segments
 	size = (int)(ptr - buffer);
 	if (size > 0) {
-		ikcp_output(kcp, buffer, size);
+		ikcp_output_pending(kcp, buffer, size, pend, &npend);
 	}
 
 	// update ssthresh
@@ -1329,6 +1398,14 @@ IUINT32 ikcp_check(const ikcpcb *kcp, IUINT32 current)
 	}
 
 	tm_flush = _itimediff(ts_flush, current);
+
+	// Segments left behind by a refused output are due already; retry them on
+	// the flush cadence instead of asking to be called again immediately.
+	if (kcp->out_blocked) {
+		minimal = (IUINT32)tm_flush;
+		if (minimal >= kcp->interval) minimal = kcp->interval;
+		return current + minimal;
+	}
 
 	for (p = kcp->snd_buf.next; p != &kcp->snd_buf; p = p->next) {
 		const IKCPSEG *seg = iqueue_entry(p, const IKCPSEG, node);

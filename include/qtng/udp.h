@@ -34,8 +34,13 @@ public:
     virtual ~DatagramLink();
     virtual std::int32_t recvfrom(char *data, std::int32_t size, DatagramPath *who) = 0;
     // Return size if the datagram was queued or intentionally dropped.
-    // 0, a short write, or a negative value is a hard failure: KcpStream
+    // 0, a short write, or any other negative value is a hard failure: KcpStream
     // closes the session. UDP-style drop-on-full must still return size.
+    // WouldBlock means nothing was sent and the link has no room right now;
+    // KcpStream keeps the segments and retries on its next flush without
+    // counting a retransmission. Only return it to a KcpStream; other streams
+    // treat it as a hard failure.
+    static const std::int32_t WouldBlock = -2;
     virtual std::int32_t sendto(const char *data, std::int32_t size, const DatagramPath &who) = 0;
 
     // Batch receive, mirroring Socket's: returns the number of bytes handled,
