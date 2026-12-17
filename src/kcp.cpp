@@ -1899,6 +1899,7 @@ SlaveKcpStreamPrivate::SlaveKcpStreamPrivate(MasterKcpStreamPrivate *parent, con
         if (!tunerEnabled && kcp) {
             ikcp_nodelay(kcp, -1, -1, 0, -1);
             tuner.lastFastResend = 0;
+            kcp->reo_gate = 1;
         }
     }
 }
@@ -2272,10 +2273,12 @@ void KcpStream::setTunerEnabled(bool enabled)
     if (enabled) {
         ikcp_nodelay(d->kcp, -1, -1, 16, -1);
         d->tuner.lastFastResend = 16;
+        d->kcp->reo_gate = 0;
     } else {
         ikcp_nodelay(d->kcp, -1, -1, 10, -1);
         d->tuner.lastFastResend = 0;
         d->kcp->fastlimit = -1;
+        d->kcp->reo_gate = 1;
     }
 }
 
