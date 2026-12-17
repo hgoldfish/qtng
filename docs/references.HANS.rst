@@ -4449,7 +4449,8 @@ listen/connect/accept、keepalive，以及自适应发送队列水位。它只�
   ``min(Tuner 额度, 该上限, rmt_wnd)``。冷启动预算为 256 段。
 * ``setTunerEnabled`` / ``tunerEnabled`` — 为 true（默认，``KcpSocket`` 使用）时，
   内部按 BBRv1 风格每拍调整发送预算，且 ikcp ``fastresend`` 初值为 16（可按乱序
-  调整）。丢包不作为容量信号。为 false 时 Tuner 不再改写 ``sendBudgetSegs``，
+  调整）。有丢包且无排队延迟时，Tuner 可做有上限的投递速率补偿并跳过 ProbeRTT，
+  避免随机丢包把窗口打穿。为 false 时 Tuner 不再改写 ``sendBudgetSegs``，
   ``fastresend`` 保持 0。SLOW 多路径将其设为 false，并由外部写入预算。
   ``accept()`` 得到的 slave 在创建时快照该标志，与 MTU 相同。
 * ``setSendBudgetSegs`` — 写入 ``sendBudgetSegs`` 并 ``applySendWindow()``。仅当

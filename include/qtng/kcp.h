@@ -76,9 +76,11 @@ public:
     std::uint8_t protocolVersion() const;
 
     // When true (default), the send-budget Tuner runs and ikcp fastresend is
-    // enabled (single-path KcpSocket). When false, the Tuner does not rewrite
-    // sendBudgetSegs and fastresend stays 0 (multipath: reorder is not loss).
-    // Accept()-ed slaves snapshot the flag at construction.
+    // enabled (single-path KcpSocket). Under loss without queueing delay the
+    // Tuner may apply a capped delivery-rate compensation and skip ProbeRTT
+    // so random loss does not collapse the window. When false, the Tuner does
+    // not rewrite sendBudgetSegs and fastresend stays 0 (multipath: reorder is
+    // not loss). Accept()-ed slaves snapshot the flag at construction.
     void setTunerEnabled(bool enabled);
     bool tunerEnabled() const;
 

@@ -86,6 +86,8 @@ static constexpr uint32_t kBbrMinSegs = 8;
 static constexpr uint64_t kBbrProbeRttDurationMs = 200;
 static constexpr uint64_t kBbrProbeRttIntervalMs = 10000;
 
+static constexpr double kLossCompensateMaxGain = 1.5;
+
 static std::atomic<uint64_t> g_segmentOsAllocs{0};
 
 class KcpSegmentPool
@@ -642,12 +644,6 @@ void KcpStreamPrivate::runTuner(uint64_t now)
 
     const uint32_t srttForBdp = tuner.srttMin > 0 ? tuner.srttMin : max(srtt, 1u);
     const double btlBps = tuner.sendBw.maxBps;
-    uint32_t bdpSegs = kBbrMinSegs;
-    if (btlBps > 0 && segBytes > 0) {
-        const double bdpBytes = btlBps * static_cast<double>(srttForBdp) / 8000.0;
-        bdpSegs = max(kBbrMinSegs, static_cast<uint32_t>(bdpBytes / segBytes + 0.999));
-    }
-    const uint32_t inflight = kcp->snd_nxt - kcp->snd_una;
 
     const int32_t rttVar = kcp->rx_rttval > 0 ? kcp->rx_rttval : 0;
     const uint32_t qdelay = (kcp->rx_srtt > 0 && tuner.srttMin > 0
@@ -664,6 +660,18 @@ void KcpStreamPrivate::runTuner(uint64_t now)
     } else {
         tuner.inflateStreak = 0;
     }
+
+    double btlBwEff = btlBps;
+    if (tuner.lossRate > 0.0 && !delayReduce && btlBps > 0.0) {
+        const double keep = max(1.0 - tuner.lossRate, 1.0 / kLossCompensateMaxGain);
+        btlBwEff = btlBps / keep;
+    }
+    uint32_t bdpSegs = kBbrMinSegs;
+    if (btlBwEff > 0 && segBytes > 0) {
+        const double bdpBytes = btlBwEff * static_cast<double>(srttForBdp) / 8000.0;
+        bdpSegs = max(kBbrMinSegs, static_cast<uint32_t>(bdpBytes / segBytes + 0.999));
+    }
+    const uint32_t inflight = kcp->snd_nxt - kcp->snd_una;
 
     if (tuner.lastProbeRtt == 0) {
         tuner.lastProbeRtt = now;
@@ -690,7 +698,8 @@ void KcpStreamPrivate::runTuner(uint64_t now)
             }
         }
     } else if (tuner.state == BbrState::ProbeBw) {
-        if (!appLimited && now - tuner.lastProbeRtt >= kBbrProbeRttIntervalMs) {
+        if (!(tuner.lossRate > 0.0) && !appLimited
+                && now - tuner.lastProbeRtt >= kBbrProbeRttIntervalMs) {
             tuner.probeRttMinSrtt = 0;
             tuner.probeRttUntil = now + kBbrProbeRttDurationMs;
             tuner.state = BbrState::ProbeRtt;
@@ -707,7 +716,11 @@ void KcpStreamPrivate::runTuner(uint64_t now)
             tuner.probeRttMinSrtt = tuner.probeRttMinSrtt == 0 ? cur : min(tuner.probeRttMinSrtt, cur);
         }
 
-        if (now >= tuner.probeRttUntil && inflight <= kBbrMinSegs) {
+        if (tuner.lossRate > 0.0) {
+            tuner.lastProbeRtt = now;
+            tuner.probeRttMinSrtt = 0;
+            tuner.state = BbrState::ProbeBw;
+        } else if (now >= tuner.probeRttUntil && inflight <= kBbrMinSegs) {
             tuner.lastProbeRtt = now;
             tuner.srttMinStamp = now;
 
@@ -720,13 +733,10 @@ void KcpStreamPrivate::runTuner(uint64_t now)
     }
 
     if (tuner.state == BbrState::ProbeRtt) {
-
         sendBudgetSegs = kBbrMinSegs;
     } else if (tuner.state == BbrState::ProbeBw) {
-
         sendBudgetSegs = min(memoryCapSegs, max(kBbrMinSegs, max(bdpSegs, tuner.probeCeiling)));
     } else {
-
         uint32_t targetSegs;
         if (tuner.state == BbrState::Startup && btlBps <= 0) {
 
@@ -737,7 +747,6 @@ void KcpStreamPrivate::runTuner(uint64_t now)
             targetSegs = static_cast<uint32_t>(min<double>(memoryCapSegs,
                     static_cast<double>(bdpSegs) * gain + 0.999));
         }
-
         const bool startupGrow = tuner.state == BbrState::Startup;
         sendBudgetSegs = stepKcpSendBudgetBbr(sendBudgetSegs, targetSegs, memoryCapSegs, appLimited,
                                              startupGrow, kBbrMinSegs);

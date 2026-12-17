@@ -52,8 +52,10 @@ public:
     quint8 protocolVersion() const;
 
     // When true (default), the send-budget Tuner runs and ikcp fastresend is
-    // enabled. When false, the Tuner does not rewrite sendBudgetSegs and
-    // fastresend stays 0 (multipath). Accept()-ed slaves snapshot the flag.
+    // enabled. Under loss without queueing delay the Tuner may apply capped
+    // delivery-rate compensation and skip ProbeRTT. When false, the Tuner does
+    // not rewrite sendBudgetSegs and fastresend stays 0 (multipath).
+    // Accept()-ed slaves snapshot the flag.
     void setTunerEnabled(bool enabled);
     bool tunerEnabled() const;
 

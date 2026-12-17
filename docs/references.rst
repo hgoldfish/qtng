@@ -4874,11 +4874,12 @@ Public knobs:
   ``min(Tuner budget, this limit, rmt_wnd)``. Cold-start budget is 256 segments.
 * ``setTunerEnabled`` / ``tunerEnabled`` — when true (default, used by
   ``KcpSocket``), an internal BBRv1-style send-budget Tuner runs each period
-  and ikcp ``fastresend`` starts at 16 (may adapt from reorder). Loss is not
-  used as a capacity signal. When false, the Tuner does not rewrite
-  ``sendBudgetSegs`` and ``fastresend`` stays 0. SLOW multipath sets this to
-  false and drives the budget from outside. ``accept()`` slaves snapshot the
-  flag at construction, like MTU.
+  and ikcp ``fastresend`` starts at 16 (may adapt from reorder). Under loss
+  without queueing delay the Tuner may apply a capped delivery-rate
+  compensation and skip ProbeRTT so random loss does not collapse the window.
+  When false, the Tuner does not rewrite ``sendBudgetSegs`` and ``fastresend``
+  stays 0. SLOW multipath sets this to false and drives the budget from
+  outside. ``accept()`` slaves snapshot the flag at construction, like MTU.
 * ``setSendBudgetSegs`` — write ``sendBudgetSegs`` and ``applySendWindow()``.
   Returns true only when the Tuner is disabled; otherwise returns false so an
   external budget is not overwritten by the next Tuner period. ``0`` is allowed
