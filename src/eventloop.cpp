@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 
 #include "qtng/eventloop.h"
 #include "qtng/utils/platform.h"
@@ -331,6 +332,9 @@ ScopedIoWatcher::~ScopedIoWatcher()
     }
 }
 
+struct KillCoroutineFunctor;
+struct StartCoroutineFunctor;
+
 class CoroutinePrivate
 {
 public:
@@ -340,7 +344,7 @@ public:
     {
         q->finished.addCallback([this](BaseCoroutine *) { finishedEvent.set(); });
     }
-    ~CoroutinePrivate() = default;
+    ~CoroutinePrivate();
 
     Coroutine *q_func() { return q_ptr; }
     const Coroutine *q_func() const { return q_ptr; }
@@ -348,6 +352,8 @@ public:
     Coroutine * const q_ptr;
     Event finishedEvent;
     int callbackId;
+    std::set<KillCoroutineFunctor *> pendingKills;
+    std::set<StartCoroutineFunctor *> pendingStarts;
 
     friend struct StartCoroutineFunctor;
     friend struct KillCoroutineFunctor;
@@ -358,13 +364,20 @@ struct StartCoroutineFunctor : public Functor
     explicit StartCoroutineFunctor(CoroutinePrivate *cp)
         : cp(cp)
     {
+        if (cp) {
+            cp->pendingStarts.insert(this);
+        }
     }
-    ~StartCoroutineFunctor() override = default;
+    ~StartCoroutineFunctor() override
+    {
+        if (cp) {
+            cp->pendingStarts.erase(this);
+        }
+    }
     CoroutinePrivate *cp;
     bool operator()() override
     {
         if (!cp) {
-            ngWarning() << "startCouroutine is called without coroutine.";
             return false;
         }
         cp->callbackId = 0;
@@ -382,9 +395,15 @@ struct KillCoroutineFunctor : public Functor
         : cp(cp)
         , e(e)
     {
+        if (cp) {
+            cp->pendingKills.insert(this);
+        }
     }
     ~KillCoroutineFunctor() override
     {
+        if (cp) {
+            cp->pendingKills.erase(this);
+        }
         if (e) {
             delete e;
         }
@@ -394,7 +413,6 @@ struct KillCoroutineFunctor : public Functor
     bool operator()() override
     {
         if (!cp) {
-            ngWarning() << "killCoroutine is called without coroutine";
             delete e;
             e = nullptr;
             return false;
@@ -408,6 +426,16 @@ struct KillCoroutineFunctor : public Functor
         return true;
     }
 };
+
+CoroutinePrivate::~CoroutinePrivate()
+{
+    for (KillCoroutineFunctor *functor : pendingKills) {
+        functor->cp = nullptr;
+    }
+    for (StartCoroutineFunctor *functor : pendingStarts) {
+        functor->cp = nullptr;
+    }
+}
 
 Coroutine::Coroutine(size_t stackSize)
     : BaseCoroutine(nullptr, stackSize)

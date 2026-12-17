@@ -249,7 +249,7 @@ bool CoroutineGroup::killall(bool join)
             if (coroutine.data() == Coroutine::current()) {
                 continue;
             }
-            if (coroutine->isRunning()) {
+            if (!coroutine->isFinished()) {
                 try {
                     coroutine->join();
                 } catch (CoroutineException &) {

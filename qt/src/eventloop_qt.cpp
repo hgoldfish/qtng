@@ -345,7 +345,11 @@ bool QtEventLoopCoroutinePrivate::runUntil(BaseCoroutine *coroutine)
         constexpr int SubEventLoopExitValue = 9527;
         Deferred<BaseCoroutine *>::Callback shutdown = [sub](BaseCoroutine *) { sub->exit(SubEventLoopExitValue); };
         const int callbackId = coroutine->finished.addCallback(shutdown);
+        const int guardId = current->finished.addCallback([this, old](BaseCoroutine *) {
+            loopCoroutine = old;
+        });
         const int exitValue = sub->exec();
+        current->finished.remove(guardId);
         coroutine->finished.remove(callbackId);
         loopCoroutine = old;
         return exitValue == SubEventLoopExitValue;
