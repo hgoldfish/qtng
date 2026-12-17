@@ -36,10 +36,6 @@ static ParserResult parseArguments(const string &configFilePath, JokerClientConf
 
     PosixPath configPath(configFilePath);
     if (!configPath.isReadable()) {
-        if (looksLikeConfigPath(configFilePath)) {
-            *errorMessage = "configure file `" + configFilePath + "` is not readable.";
-            return Failed;
-        }
         if (isHostAddress(configFilePath)) {
             *server = make_shared<JokerServerConnection>();
             (*server)->remoteAddress = configFilePath;
