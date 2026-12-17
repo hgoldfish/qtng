@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <string>
@@ -176,8 +177,33 @@ inline bool isDomainName(const std::string &str)
     return true;
 }
 
+inline bool looksLikeConfigPath(const std::string &str)
+{
+    if (str.empty()) {
+        return false;
+    }
+    if (str[0] == '~') {
+        return true;
+    }
+    if (str.find('/') != std::string::npos || str.find('\\') != std::string::npos) {
+        return true;
+    }
+    static const char *const extensions[] = {".txt", ".conf", ".ini", ".cfg", ".json", ".yml", ".yaml"};
+    const std::string lower = qtng::utils::toLower(str);
+    for (const char *ext : extensions) {
+        const std::size_t extLen = std::strlen(ext);
+        if (lower.size() > extLen && lower.compare(lower.size() - extLen, extLen, ext) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline bool isHostAddress(const std::string &str)
 {
+    if (looksLikeConfigPath(str)) {
+        return false;
+    }
     qtng::HostAddress addr(str);
     if (!addr.isNull()) {
         return true;

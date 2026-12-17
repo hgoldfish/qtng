@@ -256,6 +256,9 @@ shared_ptr<VirtualChannel> JokerClient::_makeChannel()
         } catch (TimeoutException &) {
         }
         if (!success) {
+            printf("cannot connect to remote `%s` (%s:%u). if you meant a config file, check the path.\n",
+                   server->name.c_str(), server->remoteAddress.c_str(),
+                   static_cast<unsigned>(server->remotePort));
             return shared_ptr<VirtualChannel>();
         }
         printf("Connected to server `%s`.\n", server->name.c_str());
