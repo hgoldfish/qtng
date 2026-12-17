@@ -35,6 +35,7 @@ struct KcpStreamStats {
     std::uint32_t rxSrtt;          // smoothed RTT (ms)
     std::uint32_t srttMin;         // Tuner's 10s-window minimum srtt (ms)
     std::uint32_t mss;             // ikcp mss (bytes)
+    std::uint32_t blockedOutputs;  // cumulative IKCP_OUTPUT_WOULDBLOCK refusals
 };
 
 // Diagnostic counter: number of real heap allocations made for ikcp segments so
@@ -79,8 +80,10 @@ public:
     // enabled (single-path KcpSocket). Under loss without queueing delay the
     // Tuner may apply a capped delivery-rate compensation and skip ProbeRTT
     // so random loss does not collapse the window. When false, the Tuner does
-    // not rewrite sendBudgetSegs and fastresend stays 0 (multipath: reorder is
-    // not loss). Accept()-ed slaves snapshot the flag at construction.
+    // not rewrite sendBudgetSegs; fastresend becomes 10 with time-gated
+    // retransmit (multipath: reorder is not loss) and ACK/data output is
+    // split so WouldBlock backpressure can protect data segments.
+    // Accept()-ed slaves snapshot the flag at construction.
     void setTunerEnabled(bool enabled);
     bool tunerEnabled() const;
 

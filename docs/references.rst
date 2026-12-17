@@ -4893,7 +4893,7 @@ Public knobs:
 * ``setTearDownTime`` / ``tearDownTime`` — idle / drain timeout.
 * ``stats()`` — read-only ``KcpStreamStats`` (sndWnd, sendBudgetSegs,
   memoryCapSegs, waitsnd, sndUna, sndNxt, sentSegs, rmtWnd, rcvWnd, rxSrtt,
-  srttMin, mss, resend counters, lossRate, deliveryBps).
+  srttMin, mss, resend counters, lossRate, deliveryBps, blockedOutputs).
 * ``plaintextLooksCritical(data, size)`` — static helper for multipath /
   redundant-send layers: true when the DatagramLink plaintext is CLOSE,
   KEEPALIVE, native ikcp ACK (``0x52``), or a legacy ``DATA`` (``0x01``)

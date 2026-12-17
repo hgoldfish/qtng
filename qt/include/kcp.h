@@ -29,6 +29,7 @@ struct KcpStreamStats {
     quint32 rxSrtt;
     quint32 srttMin;
     quint32 mss;
+    quint32 blockedOutputs;
 };
 
 class KcpStreamPrivate;

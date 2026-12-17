@@ -56,6 +56,7 @@ static KcpStreamStats toQtStats(const QTNG_NAMESPACE::KcpStreamStats &s)
     out.rxSrtt = s.rxSrtt;
     out.srttMin = s.srttMin;
     out.mss = s.mss;
+    out.blockedOutputs = s.blockedOutputs;
     return out;
 }
 

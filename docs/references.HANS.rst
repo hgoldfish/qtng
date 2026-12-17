@@ -4464,7 +4464,7 @@ listen/connect/accept、keepalive，以及自适应发送队列水位。它只�
 * ``setTearDownTime`` / ``tearDownTime`` — 空闲 / 排空超时。
 * ``stats()`` — 只读 ``KcpStreamStats``（sndWnd、sendBudgetSegs、memoryCapSegs、
   waitsnd、sndUna、sndNxt、sentSegs、rmtWnd、rcvWnd、rxSrtt、srttMin、mss、重传计数、
-  lossRate、deliveryBps）。
+  lossRate、deliveryBps、blockedOutputs）。
 * ``plaintextLooksCritical(data, size)`` — 静态辅助函数，供多路径/冗余发送层使用：
   当 DatagramLink 明文为 CLOSE、KEEPALIVE、原生 ikcp ACK（``0x52``），或旧版
   ``DATA``（``0x01``）包装且偏移 5 处 ikcp cmd 为 ACK 时返回 true。

@@ -247,8 +247,9 @@ public:
     virtual bool listen(int backlog) = 0;
 public:
     void applyFixedPolicy(uint32_t mtu);
+    void applyTunerIkcpFlags();
     void recalculateMemoryCap();
-    void applyExternalReceiveWindow();
+    void applyReceiveWindow();
     void applySendWindow();
     void runTuner(uint64_t now);
     KcpStreamStats snapshotStats() const;
@@ -382,7 +383,7 @@ void kcp_writelog(const char *log, struct IKCPCB *, void *)
 }
 #endif
 
-int kcp_callback(const char *buf, int len, ikcpcb *kcp, void *user)
+int kcp_callback(const char *buf, int len, ikcpcb *, void *user)
 {
     KcpStreamPrivate *p = static_cast<KcpStreamPrivate *>(user);
     if (!p || !buf || len > 65535) {
@@ -460,25 +461,40 @@ KcpStreamPrivate::~KcpStreamPrivate()
     ikcp_release(kcp);
 }
 
+void KcpStreamPrivate::applyTunerIkcpFlags()
+{
+    if (!kcp) {
+        return;
+    }
+    if (tunerEnabled) {
+        ikcp_nodelay(kcp, -1, -1, 16, -1);
+        tuner.lastFastResend = 16;
+        kcp->fastlimit = 5;
+        kcp->reo_gate = 0;
+        kcp->ack_split = 0;
+        kcp->dead_link = 10;
+    } else {
+        ikcp_nodelay(kcp, -1, -1, 10, -1);
+        tuner.lastFastResend = 0;
+        kcp->fastlimit = -1;
+        kcp->reo_gate = 1;
+        kcp->ack_split = 1;
+        kcp->dead_link = 1000;
+        applyReceiveWindow();
+    }
+}
+
 void KcpStreamPrivate::applyFixedPolicy(uint32_t mtu)
 {
-
     const uint32_t clampedMtu = max(mtu, 50u);
-    // resend=0 disables fast retransmit. Tuner-on keeps the default (16, then
-    // Tuner adapts). A later setTunerEnabled(false) switches to resend=10 with
-    // an unlimited fastlimit; slaves of a tuner-off master use 0.
-    const int resend = tunerEnabled ? 16 : 0;
-    ikcp_nodelay(kcp, 1, 10, resend, 1);
-    if (!tunerEnabled) {
-        tuner.lastFastResend = 0;
-    }
+    ikcp_nodelay(kcp, 1, 10, 16, 1);
     ikcp_setmtu(kcp, static_cast<int>(clampedMtu));
     ikcp_wndsize(kcp, 1024, 1024);
 
     segmentPool.setClassSize(sizeof(IKCPSEG) + kcp->mss);
     kcp->rx_minrto = 30;
-    kcp->dead_link = 1000;
     recalculateMemoryCap();
+    applyTunerIkcpFlags();
     applySendWindow();
 }
 
@@ -499,10 +515,10 @@ void KcpStreamPrivate::recalculateMemoryCap()
     memoryCapSegs = static_cast<uint32_t>(segs);
 }
 
-void KcpStreamPrivate::applyExternalReceiveWindow()
+void KcpStreamPrivate::applyReceiveWindow()
 {
     // runTuner is the only thing that grows rcv_wnd, and it never runs with the
-    // tuner off, so external-budget (multipath) streams would stay at the fixed
+    // tuner off, so multipath (external-budget) streams would stay at the fixed
     // 1024. On a lossy long-RTT aggregate the receive window must span RTT plus
     // the RTO stall of a hole; 1024 segments caps that at roughly 15 Mbit/s.
     if (tunerEnabled) {
@@ -812,6 +828,7 @@ KcpStreamStats KcpStreamPrivate::snapshotStats() const
     s.rxSrtt = kcp && kcp->rx_srtt > 0 ? static_cast<uint32_t>(kcp->rx_srtt) : 0;
     s.srttMin = tuner.srttMin;
     s.mss = kcp ? kcp->mss : 0;
+    s.blockedOutputs = kcp ? kcp->xmit_blocked : 0;
     return s;
 }
 
@@ -1672,11 +1689,8 @@ SlaveKcpStreamPrivate::SlaveKcpStreamPrivate(MasterKcpStreamPrivate *parent, con
         protocolVersion = parent->protocolVersion;
 
         tunerEnabled = parent->tunerEnabled;
-        if (!tunerEnabled && kcp) {
-            ikcp_nodelay(kcp, -1, -1, 0, -1);
-            tuner.lastFastResend = 0;
-            kcp->reo_gate = 1;
-            applyExternalReceiveWindow();
+        if (!tunerEnabled) {
+            applyTunerIkcpFlags();
         }
     }
 }
@@ -1813,7 +1827,7 @@ void KcpStream::setPacketSize(uint32_t udpPacketSize)
 
         d->segmentPool.setClassSize(sizeof(IKCPSEG) + d->kcp->mss);
         d->recalculateMemoryCap();
-        d->applyExternalReceiveWindow();
+        d->applyReceiveWindow();
         d->applySendWindow();
     }
 }
@@ -1833,7 +1847,7 @@ void KcpStream::setSendBufferLimit(uint64_t bytes)
     ScopedLock<RLock> l(d->kcpLock);
     d->sendBufferLimitBytes = bytes;
     d->recalculateMemoryCap();
-    d->applyExternalReceiveWindow();
+    d->applyReceiveWindow();
     d->sendBudgetSegs = min(d->sendBudgetSegs, d->memoryCapSegs);
     d->applySendWindow();
 }
@@ -2038,20 +2052,7 @@ void KcpStream::setTunerEnabled(bool enabled)
     NG_D(KcpStream);
     ScopedLock<RLock> l(d->kcpLock);
     d->tunerEnabled = enabled;
-    if (!d->kcp) {
-        return;
-    }
-    if (enabled) {
-        ikcp_nodelay(d->kcp, -1, -1, 16, -1);
-        d->tuner.lastFastResend = 16;
-        d->kcp->reo_gate = 0;
-    } else {
-        ikcp_nodelay(d->kcp, -1, -1, 10, -1);
-        d->tuner.lastFastResend = 0;
-        d->kcp->fastlimit = -1;
-        d->kcp->reo_gate = 1;
-        d->applyExternalReceiveWindow();
-    }
+    d->applyTunerIkcpFlags();
 }
 
 bool KcpStream::tunerEnabled() const

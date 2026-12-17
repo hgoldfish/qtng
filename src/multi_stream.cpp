@@ -234,7 +234,6 @@ public:
     string name;
     SizedQueue<string> receivingQueue;
     SizedQueue<WritingPacket> sendingQueue;
-    uint32_t activeReceivers = 0;
     uint32_t sendCredit = 0;
     uint32_t windowUpdatePending = 0;
     Event creditEvent;
@@ -1484,10 +1483,6 @@ string MultiStreamSlave::recvPacket()
     if (d->receivingQueue.isEmpty() && d->error != MultiStreamMaster::NoError) {
         return string();
     }
-    ++d->activeReceivers;
-    shared_ptr<void> receiverGuard = shared_ptr<void>(nullptr, [d](void *) {
-        --d->activeReceivers;
-    });
     string packet = d->receivingQueue.get();
     if (packet.empty()) {
         return string();

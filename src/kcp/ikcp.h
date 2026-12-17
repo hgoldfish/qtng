@@ -306,6 +306,14 @@ struct IKCPCB
 	// fast-resent only after its hole has outlived reo_wnd ms since a later
 	// segment was first acked; reo_wnd tracks observed reorder (see ikcp.c).
 	IUINT32 reo_gate, reo_wnd;
+	// Most recent time a send-side segment was retired (selective ACK or UNA).
+	// Used by RACK-style RTO: when later progress exists, only holes that have
+	// aged past the reorder window are retransmitted on timer expiry.
+	IUINT32 rack_ts;
+	// When non-zero, ikcp_flush emits ACK/WASK/WINS in their own datagrams
+	// before any PUSH data, so a WouldBlock-aware link can classify data by
+	// the first byte without mistaking mixed ACK+data for critical control.
+	IUINT32 ack_split;
 	// Set by ikcp_flush when output returned IKCP_OUTPUT_WOULDBLOCK; cleared at
 	// the start of the next flush. While set, ikcp_check ignores segments that
 	// are already due, otherwise the caller would spin on them.
