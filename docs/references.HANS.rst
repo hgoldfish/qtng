@@ -4534,7 +4534,8 @@ listen/connect/accept、keepalive，以及自适应发送队列水位。它只�
 ikcp MTU 相关接口），而是使用 BEP-29 / LEDBAT 参数：
 
 * ``setDelayTarget`` / ``delayTarget`` — LEDBAT 目标单向时延（默认 100 ms）
-* ``setMaxWindow`` / ``maxWindow`` — 拥塞窗口上限
+* ``setMaxWindow`` / ``maxWindow`` — ``setMaxWindow`` 为拥塞窗口上限，``maxWindow``
+  为当前活动窗口。新连接从单包窗口起步，经慢启动打开。
 * ``setPacketSize`` / ``packetSize`` / ``payloadSizeHint`` — DATA 载荷大小
 * ``setReceiveBufferSize`` / ``receiveBufferSize`` — 通告接收窗口
 * ``setIdleTimeout`` / ``idleTimeout`` — 可选空闲断开（0 表示禁用）
@@ -4542,7 +4543,16 @@ ikcp MTU 相关接口），而是使用 BEP-29 / LEDBAT 参数：
   当 µTP v1 首字节编码为 ``ST_FIN`` / ``ST_STATE`` / ``ST_RESET`` 时返回 true。
 
 线协议为 µTP v1（``ST_DATA`` / ``ST_FIN`` / ``ST_STATE`` / ``ST_RESET`` / ``ST_SYN``），
-按 ``connection_id`` 解复用。运行时不依赖 libutp。
+按 ``connection_id`` 解复用。运行时不依赖 libutp，但丢包恢复对齐经典 libutp：
+
+* 乱序时在 ``ST_STATE`` 上携带选择性 ACK（扩展类型 1、4 字节位图，基准
+  ``ack_nr+2``）。
+* SACK 驱动快重传：洞后至少确认 3 个包即重传（单次最多 4 个），并在 100 ms
+  冷却内将窗口减半。
+* Karn 式 RTT 采样（仅从未重传的包）；``RTO = max(rtt + 4·rtt_var, 1s)``。
+* RTO 超时：窗口坍缩到单包、重进慢启动（``ssthresh`` 保持足够高以便重新打开管道），
+  只重发最老一包（随后 ACK 可触发一次 fast-timeout 重试）。拥塞窗口是软发送提示，
+  避免 ``sendall`` 先于 ``recvall`` 的用法在对端窗口为 0 时死锁。
 
 ``connect()`` 在 ``ConnectingState`` 下执行 SYN/SYN-ACK 握手，带 10 秒硬超时：对端
 无应答时返回失败并回到 ``UnconnectedState``（错误为 ``SocketTimeoutError``），不会无限

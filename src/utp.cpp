@@ -45,6 +45,16 @@ constexpr float kDefaultIdleTimeoutSec = 0.0f;
 constexpr std::uint32_t kDefaultPacketSize = 1400;
 constexpr std::uint32_t kDefaultReceiveBuffer = 256 * 1024;
 constexpr std::uint32_t kInitialTimeoutMs = 1000;
+constexpr std::uint32_t kMinRtoMs = 1000;
+constexpr std::uint32_t kMaxRtoMs = 60000;
+constexpr std::uint32_t kInitialRttVarMs = 800;
+constexpr std::uint32_t kDupAcksBeforeResend = 3;
+constexpr std::uint32_t kMaxFastResend = 4;
+constexpr std::uint32_t kMaxWindowDecayMs = 100;
+constexpr std::uint32_t kSackBitmapBytes = 4;
+constexpr std::uint32_t kSackExtOverhead = 6;
+constexpr std::uint32_t kMaxCwndIncreasePerRtt = 3000;
+constexpr int kMaxRetransmits = 5;
 
 inline std::uint64_t currentMicros()
 {
@@ -122,8 +132,10 @@ struct SentPacket
     std::uint16_t seq;
     std::uint64_t sentMicros;
     bool needAck;
+    bool sacked;
+    bool needResend;
     int transmitCount;
-    std::uint32_t rto;  // per-packet retransmit timeout (usec-based backoff)
+    std::uint32_t rto;
 };
 
 }  // namespace
@@ -150,7 +162,16 @@ public:
     int32_t recv(char *data, int32_t size, bool all);
     int32_t peek(char *data, int32_t size);
 
-    void ackPackets(std::uint16_t ackNrNew);
+    std::uint32_t ackPackets(std::uint16_t ackNrNew);
+    bool markPacketAcked(SentPacket &pkt, bool sampleRtt);
+    std::uint32_t selectiveAck(std::uint16_t base, const std::uint8_t *mask, std::uint8_t len);
+    void updateRtt(std::uint32_t erttMs);
+    void refreshRto();
+    void maybeDecayWin();
+    void applyCongestionControl(std::uint32_t bytesAcked, std::uint32_t ourDelayUs);
+    void retransmitPacket(SentPacket &pkt);
+    void flushNeedResend();
+    void updatePacketHeader(SentPacket &pkt);
     bool handleDatagram(const char *buf, int32_t len, const DatagramPath &remote);
     void doUpdate();
     void updateTimers();
@@ -163,6 +184,8 @@ public:
     void noteActivity();
     void enterConnected();
     std::uint32_t effectivePayloadSize() const;
+    std::uint32_t minPacketWindow() const;
+    SentPacket *oldestUnacked();
 
     UtpStream * const q_ptr;
     CoroutineGroup *operations;
@@ -187,26 +210,31 @@ public:
     std::uint16_t ackNr;
     std::uint16_t recvConnId;
     std::uint16_t sendConnId;
+    std::uint16_t fastResendSeqNr;
 
     std::uint32_t curWindow;
     std::uint32_t maxWindow;
+    std::uint32_t maxWindowCap;
     std::uint32_t packetSize;
     std::uint32_t receiveBufferSize;
     float delayTargetMs;
     float idleTimeoutSec;
 
     std::uint32_t replyMicro;
-    std::uint32_t baseDelay;  // min-RTT baseline in microseconds
+    std::uint32_t baseDelay;
 
-    // Advertised receive window of the peer (bytes). Updated from every
-    // incoming packet's wndSize field so the sender respects the peer's
-    // application-level backpressure, not just its own congestion window.
     std::uint32_t peerWindow;
 
     std::uint32_t timeoutMs;
-
+    std::uint32_t rttMs;
+    std::uint32_t rttVarMs;
+    std::uint32_t ssthresh;
+    std::uint32_t retransmitCount;
+    std::uint64_t lastWinDecayMs;
     std::uint64_t lastActivityMicros;
 
+    bool slowStart;
+    bool fastTimeout;
     bool finSent;
     bool finReceived;
     bool receivingCoroutineStarted = false;
@@ -271,8 +299,10 @@ UtpStreamPrivate::UtpStreamPrivate(UtpStream *q)
     , ackNr(0)
     , recvConnId(0)
     , sendConnId(0)
+    , fastResendSeqNr(1)
     , curWindow(0)
-    , maxWindow(kDefaultMaxWindow)
+    , maxWindow(kDefaultPacketSize)
+    , maxWindowCap(kDefaultMaxWindow)
     , packetSize(kDefaultPacketSize)
     , receiveBufferSize(kDefaultReceiveBuffer)
     , delayTargetMs(kDefaultDelayTargetMs)
@@ -280,8 +310,15 @@ UtpStreamPrivate::UtpStreamPrivate(UtpStream *q)
     , replyMicro(0)
     , baseDelay(0)
     , peerWindow(kDefaultMaxWindow)
-    , timeoutMs(1000)
+    , timeoutMs(kInitialTimeoutMs)
+    , rttMs(0)
+    , rttVarMs(kInitialRttVarMs)
+    , ssthresh(kDefaultMaxWindow)
+    , retransmitCount(0)
+    , lastWinDecayMs(0)
     , lastActivityMicros(currentMicros())
+    , slowStart(true)
+    , fastTimeout(false)
     , finSent(false)
     , finReceived(false)
 {
@@ -306,6 +343,21 @@ std::uint32_t UtpStreamPrivate::effectivePayloadSize() const
     return packetSize - kUtpHeaderSize;
 }
 
+std::uint32_t UtpStreamPrivate::minPacketWindow() const
+{
+    return packetSize;
+}
+
+SentPacket *UtpStreamPrivate::oldestUnacked()
+{
+    for (SentPacket &pkt : sendQueue) {
+        if (!pkt.sacked) {
+            return &pkt;
+        }
+    }
+    return nullptr;
+}
+
 void UtpStreamPrivate::noteActivity()
 {
     lastActivityMicros = currentMicros();
@@ -322,12 +374,146 @@ void UtpStreamPrivate::enterConnected()
     operations->spawnWithName("update_utp", [this] { doUpdate(); }, false);
 }
 
+void UtpStreamPrivate::updateRtt(std::uint32_t erttMs)
+{
+    if (rttMs == 0) {
+        rttMs = erttMs;
+        rttVarMs = erttMs / 2;
+    } else {
+        const int delta = static_cast<int>(rttMs) - static_cast<int>(erttMs);
+        const int absDelta = delta >= 0 ? delta : -delta;
+        rttVarMs = rttVarMs + static_cast<std::uint32_t>(absDelta - static_cast<int>(rttVarMs)) / 4;
+        rttMs = rttMs - rttMs / 8 + erttMs / 8;
+    }
+    refreshRto();
+}
+
+void UtpStreamPrivate::refreshRto()
+{
+    if (rttMs == 0) {
+        return;
+    }
+    timeoutMs = max(rttMs + rttVarMs * 4, kMinRtoMs);
+    if (timeoutMs > kMaxRtoMs) {
+        timeoutMs = kMaxRtoMs;
+    }
+}
+
+void UtpStreamPrivate::maybeDecayWin()
+{
+    const std::uint64_t nowMs = currentMicros() / 1000;
+    if (lastWinDecayMs != 0 && nowMs - lastWinDecayMs < kMaxWindowDecayMs) {
+        return;
+    }
+    lastWinDecayMs = nowMs;
+    maxWindow = max(maxWindow / 2, minPacketWindow());
+    slowStart = false;
+    ssthresh = max(maxWindow, minPacketWindow() * 16);
+}
+
+void UtpStreamPrivate::applyCongestionControl(std::uint32_t bytesAcked, std::uint32_t ourDelayUs)
+{
+    if (bytesAcked == 0) {
+        return;
+    }
+    const std::uint32_t targetUs = static_cast<std::uint32_t>(delayTargetMs * 1000.0f);
+    const double windowFactor =
+            static_cast<double>(min(bytesAcked, maxWindow)) / static_cast<double>(max(maxWindow, bytesAcked));
+    const double offTarget = static_cast<double>(targetUs) - static_cast<double>(ourDelayUs);
+    const double delayFactor = targetUs > 0 ? offTarget / static_cast<double>(targetUs) : 0.0;
+    const double scaledGain = static_cast<double>(kMaxCwndIncreasePerRtt) * windowFactor * delayFactor;
+    std::int64_t ledbatCwnd = static_cast<std::int64_t>(maxWindow) + static_cast<std::int64_t>(scaledGain);
+    if (ledbatCwnd < static_cast<std::int64_t>(minPacketWindow())) {
+        ledbatCwnd = minPacketWindow();
+    }
+
+    if (slowStart) {
+        const std::uint32_t ssCwnd =
+                maxWindow + static_cast<std::uint32_t>(windowFactor * static_cast<double>(packetSize));
+        if (ssCwnd > ssthresh) {
+            slowStart = false;
+            maxWindow = static_cast<std::uint32_t>(ledbatCwnd);
+        } else if (ourDelayUs > static_cast<std::uint32_t>(targetUs * 0.9f)) {
+            slowStart = false;
+            ssthresh = maxWindow;
+            maxWindow = static_cast<std::uint32_t>(ledbatCwnd);
+        } else {
+            maxWindow = max(ssCwnd, static_cast<std::uint32_t>(ledbatCwnd));
+        }
+    } else {
+        maxWindow = static_cast<std::uint32_t>(ledbatCwnd);
+    }
+
+    if (maxWindow < minPacketWindow()) {
+        maxWindow = minPacketWindow();
+    }
+    if (maxWindow > maxWindowCap) {
+        maxWindow = maxWindowCap;
+    }
+}
+
+void UtpStreamPrivate::updatePacketHeader(SentPacket &pkt)
+{
+    if (pkt.bytes.size() < kUtpHeaderSize) {
+        return;
+    }
+    char *p = &pkt.bytes[0];
+    const std::uint32_t nowStamp = static_cast<std::uint32_t>(currentMicros() & 0xffffffffu);
+    const std::uint32_t recvAvail = receiveBufferSize > receivingBuffer.size()
+            ? static_cast<std::uint32_t>(receiveBufferSize - receivingBuffer.size())
+            : 0;
+    ngToBigEndian(nowStamp, reinterpret_cast<std::uint8_t *>(p + 4));
+    ngToBigEndian(replyMicro, reinterpret_cast<std::uint8_t *>(p + 8));
+    ngToBigEndian(recvAvail, reinterpret_cast<std::uint8_t *>(p + 12));
+    ngToBigEndian(ackNr, reinterpret_cast<std::uint8_t *>(p + 18));
+}
+
+void UtpStreamPrivate::retransmitPacket(SentPacket &pkt)
+{
+    pkt.transmitCount++;
+    if (pkt.transmitCount > kMaxRetransmits) {
+        error = Socket::SocketTimeoutError;
+        errorString = "uTP retransmit timeout";
+        close(true);
+        return;
+    }
+    if (pkt.needResend) {
+        curWindow += static_cast<std::uint32_t>(pkt.bytes.size());
+        pkt.needResend = false;
+    }
+    pkt.rto = timeoutMs;
+    pkt.sentMicros = currentMicros();
+    updatePacketHeader(pkt);
+    rawSend(pkt.bytes.data(), static_cast<int32_t>(pkt.bytes.size()));
+}
+
+void UtpStreamPrivate::flushNeedResend()
+{
+    std::uint32_t congLimit = maxWindow;
+    if (congLimit < minPacketWindow()) {
+        congLimit = minPacketWindow();
+    }
+    for (SentPacket &pkt : sendQueue) {
+        if (!pkt.needResend || pkt.sacked) {
+            continue;
+        }
+        if (curWindow >= congLimit) {
+            return;
+        }
+        retransmitPacket(pkt);
+        if (error != Socket::NoError) {
+            return;
+        }
+    }
+}
+
 std::string UtpStreamPrivate::buildPacket(std::uint8_t type, std::uint16_t seqOverride, const char *payload,
                                           int32_t payloadLen, bool advanceSeq)
 {
+    const bool withSack = (type == ST_STATE && !outOfOrder.empty());
     UtpWireHeader hdr;
     hdr.ver_type = makeVerType(type);
-    hdr.ext = 0;
+    hdr.ext = withSack ? 1 : 0;
     hdr.connId = (type == ST_SYN) ? recvConnId : sendConnId;
     hdr.timestamp = static_cast<std::uint32_t>(currentMicros() & 0xffffffffu);
     hdr.replyMicro = replyMicro;
@@ -345,10 +531,26 @@ std::string UtpStreamPrivate::buildPacket(std::uint8_t type, std::uint16_t seqOv
     }
     hdr.ackNr = ackNr;
 
-    std::string packet(kUtpHeaderSize + static_cast<size_t>(payloadLen > 0 ? payloadLen : 0), '\0');
+    const size_t extBytes = withSack ? kSackExtOverhead : 0;
+    std::string packet(kUtpHeaderSize + extBytes + static_cast<size_t>(payloadLen > 0 ? payloadLen : 0), '\0');
     encodeHeader(hdr, &packet[0]);
+    if (withSack) {
+        std::uint8_t *ext = reinterpret_cast<std::uint8_t *>(&packet[kUtpHeaderSize]);
+        ext[0] = 0;
+        ext[1] = static_cast<std::uint8_t>(kSackBitmapBytes);
+        std::uint32_t mask = 0;
+        for (std::uint32_t i = 0; i < kSackBitmapBytes * 8; ++i) {
+            if (outOfOrder.find(seqInc(ackNr, static_cast<std::uint16_t>(i + 2))) != outOfOrder.end()) {
+                mask |= (1u << i);
+            }
+        }
+        ext[2] = static_cast<std::uint8_t>(mask);
+        ext[3] = static_cast<std::uint8_t>(mask >> 8);
+        ext[4] = static_cast<std::uint8_t>(mask >> 16);
+        ext[5] = static_cast<std::uint8_t>(mask >> 24);
+    }
     if (payloadLen > 0 && payload) {
-        memcpy(&packet[kUtpHeaderSize], payload, static_cast<size_t>(payloadLen));
+        memcpy(&packet[kUtpHeaderSize + extBytes], payload, static_cast<size_t>(payloadLen));
     }
     return packet;
 }
@@ -363,11 +565,15 @@ void UtpStreamPrivate::sendPacket(std::uint8_t type, std::uint16_t seqOverride, 
         sp.seq = ngFromBigEndian<std::uint16_t>(packet.data() + 16);
         sp.sentMicros = currentMicros();
         sp.needAck = true;
+        sp.sacked = false;
+        sp.needResend = false;
         sp.transmitCount = 1;
         sp.rto = timeoutMs;
         curWindow += static_cast<std::uint32_t>(packet.size());
         sendQueue.push_back(sp);
         sendingQueueEmpty.clear();
+        q_ptr->busy.set();
+        q_ptr->notBusy.clear();
     }
     rawSend(packet.data(), static_cast<int32_t>(packet.size()));
 }
@@ -377,51 +583,204 @@ void UtpStreamPrivate::sendAck()
     sendPacket(ST_STATE, 0, nullptr, 0, false);
 }
 
-void UtpStreamPrivate::ackPackets(std::uint16_t ackNrNew)
+bool UtpStreamPrivate::markPacketAcked(SentPacket &pkt, bool sampleRtt)
 {
+    if (pkt.sacked) {
+        return false;
+    }
+    pkt.sacked = true;
+    if (sampleRtt && pkt.transmitCount == 1) {
+        const std::uint64_t now = currentMicros();
+        if (now >= pkt.sentMicros) {
+            updateRtt(static_cast<std::uint32_t>((now - pkt.sentMicros) / 1000));
+        }
+    }
+    if (!pkt.needResend) {
+        const std::uint32_t bytes = static_cast<std::uint32_t>(pkt.bytes.size());
+        curWindow = curWindow > bytes ? curWindow - bytes : 0;
+    }
+    pkt.needResend = false;
+    return true;
+}
+
+std::uint32_t UtpStreamPrivate::ackPackets(std::uint16_t ackNrNew)
+{
+    std::uint32_t bytesAcked = 0;
     while (!sendQueue.empty() && seqDiff(ackNrNew, sendQueue.front().seq) >= 0) {
-        curWindow -= static_cast<std::uint32_t>(sendQueue.front().bytes.size());
+        SentPacket &pkt = sendQueue.front();
+        if (!pkt.sacked) {
+            bytesAcked += static_cast<std::uint32_t>(pkt.bytes.size());
+            markPacketAcked(pkt, true);
+        }
         sendQueue.pop_front();
     }
+
+    if (seqDiff(seqInc(ackNrNew), fastResendSeqNr) >= 0) {
+        fastResendSeqNr = seqInc(ackNrNew);
+    }
+
+    refreshRto();
+    retransmitCount = 0;
+
+    if (fastTimeout) {
+        SentPacket *oldest = oldestUnacked();
+        if (!oldest || oldest->seq != fastResendSeqNr) {
+            fastTimeout = false;
+        } else if (oldest->transmitCount > 0) {
+            fastResendSeqNr = seqInc(oldest->seq);
+            retransmitPacket(*oldest);
+        }
+    }
+
     if (sendQueue.empty()) {
         sendingQueueNotFull.set();
         sendingQueueEmpty.set();
         q_ptr->busy.clear();
         q_ptr->notBusy.set();
-        // All outstanding data acknowledged: the retransmit backoff must reset,
-        // otherwise a single early loss would leave the RTO inflated for the
-        // rest of the connection and make every later loss recovery very slow.
-        timeoutMs = kInitialTimeoutMs;
-    } else if (timeoutMs > kInitialTimeoutMs) {
-        // Progress on a busy window: decay the backoff toward the base RTO.
-        timeoutMs = max(kInitialTimeoutMs, timeoutMs / 2);
+        fastTimeout = false;
+    } else {
+        const std::uint32_t effectiveWindow = min(maxWindow, peerWindow);
+        if (curWindow < effectiveWindow) {
+            sendingQueueNotFull.set();
+        }
+        flushNeedResend();
     }
+    return bytesAcked;
+}
+
+std::uint32_t UtpStreamPrivate::selectiveAck(std::uint16_t base, const std::uint8_t *mask, std::uint8_t len)
+{
+    if (sendQueue.empty() || !mask || len == 0) {
+        return 0;
+    }
+
+    const int bits = static_cast<int>(len) * 8 - 1;
+    int count = 0;
+    std::uint32_t bytesAcked = 0;
+    std::vector<std::uint16_t> resends;
+    resends.reserve(kMaxFastResend + 1);
+
+    const std::uint16_t oldestSeq = sendQueue.front().seq;
+    const std::int16_t outstanding = seqDiff(seqNr, oldestSeq);
+    const std::uint16_t windowPackets = outstanding > 0 ? static_cast<std::uint16_t>(outstanding) : 0;
+
+    for (int b = bits; b >= 0; --b) {
+        const std::uint16_t v = seqInc(base, static_cast<std::uint16_t>(b));
+        const std::uint16_t dist = static_cast<std::uint16_t>(seqNr - v - 1);
+        if (windowPackets == 0 || dist >= static_cast<std::uint16_t>(windowPackets - 1)) {
+            continue;
+        }
+
+        const bool bitSet = (mask[b >> 3] & (1 << (b & 7))) != 0;
+        if (bitSet) {
+            count++;
+        }
+
+        SentPacket *pkt = nullptr;
+        for (SentPacket &candidate : sendQueue) {
+            if (candidate.seq == v) {
+                pkt = &candidate;
+                break;
+            }
+        }
+        if (!pkt || pkt->transmitCount == 0) {
+            continue;
+        }
+
+        if (bitSet) {
+            if (!pkt->sacked) {
+                bytesAcked += static_cast<std::uint32_t>(pkt->bytes.size());
+            }
+            markPacketAcked(*pkt, true);
+            continue;
+        }
+
+        const std::uint16_t sinceFast = static_cast<std::uint16_t>(v - fastResendSeqNr);
+        if (sinceFast <= 1024 && static_cast<std::uint32_t>(count) >= kDupAcksBeforeResend) {
+            resends.push_back(v);
+        }
+    }
+
+    {
+        const std::uint16_t hole = static_cast<std::uint16_t>(base - 1);
+        const std::uint16_t sinceFast = static_cast<std::uint16_t>(hole - fastResendSeqNr);
+        if (sinceFast <= 1024 && static_cast<std::uint32_t>(count) >= kDupAcksBeforeResend) {
+            resends.push_back(hole);
+        }
+    }
+
+    bool decayed = false;
+    std::uint32_t resent = 0;
+    for (auto it = resends.rbegin(); it != resends.rend(); ++it) {
+        SentPacket *pkt = nullptr;
+        for (SentPacket &candidate : sendQueue) {
+            if (candidate.seq == *it) {
+                pkt = &candidate;
+                break;
+            }
+        }
+        if (!pkt || pkt->sacked) {
+            continue;
+        }
+        retransmitPacket(*pkt);
+        if (error != Socket::NoError) {
+            return bytesAcked;
+        }
+        fastResendSeqNr = seqInc(*it);
+        decayed = true;
+        if (++resent >= kMaxFastResend) {
+            break;
+        }
+    }
+    if (decayed) {
+        maybeDecayWin();
+    }
+    if (bytesAcked > 0) {
+        const std::uint32_t effectiveWindow = min(maxWindow, peerWindow);
+        if (curWindow < effectiveWindow) {
+            sendingQueueNotFull.set();
+        }
+    }
+    return bytesAcked;
 }
 
 void UtpStreamPrivate::flushOutgoing()
 {
-    const std::uint64_t now = currentMicros();
-    for (SentPacket &pkt : sendQueue) {
-        if (!pkt.needAck) {
-            continue;
-        }
-        const std::uint64_t elapsedMs = (now - pkt.sentMicros) / 1000;
-        if (elapsedMs > pkt.rto) {
-            pkt.transmitCount++;
-            if (pkt.transmitCount > 5) {
-                error = Socket::SocketTimeoutError;
-                errorString = "uTP retransmit timeout";
-                close(true);
-                return;
-            }
-            // Per-packet backoff: retransmitting one packet must not inflate the
-            // RTO of every other outstanding packet (that would make recovering
-            // many lost packets take exponentially long).
-            pkt.rto = min(pkt.rto * 2, 60000u);
-            pkt.sentMicros = now;
-            rawSend(pkt.bytes.data(), static_cast<int32_t>(pkt.bytes.size()));
-        }
+    flushNeedResend();
+    if (error != Socket::NoError || sendQueue.empty()) {
+        return;
     }
+
+    SentPacket *oldest = oldestUnacked();
+    if (!oldest) {
+        return;
+    }
+
+    const std::uint64_t now = currentMicros();
+    const std::uint64_t elapsedMs = (now - oldest->sentMicros) / 1000;
+    if (elapsedMs <= oldest->rto) {
+        return;
+    }
+
+    if (oldest->transmitCount >= kMaxRetransmits) {
+        error = Socket::SocketTimeoutError;
+        errorString = "uTP retransmit timeout";
+        close(true);
+        return;
+    }
+
+    timeoutMs = min(timeoutMs * 2, kMaxRtoMs);
+    // Collapse cwnd and re-enter slow start, but only retransmit the oldest
+    // packet. Marking the entire soft-inflated flight as lost (classic libutp)
+    // interacts badly with our soft window and causes RTO thrash under loss.
+    maxWindow = minPacketWindow();
+    slowStart = true;
+    ssthresh = max(maxWindowCap / 2, minPacketWindow() * 16);
+    retransmitCount++;
+
+    fastTimeout = true;
+    fastResendSeqNr = oldest->seq;
+    retransmitPacket(*oldest);
 }
 
 void UtpStreamPrivate::updateTimers()
@@ -455,30 +814,46 @@ bool UtpStreamPrivate::handleDatagram(const char *buf, int32_t len, const Datagr
         return true;
     }
 
+    const std::uint8_t *cursor = reinterpret_cast<const std::uint8_t *>(buf) + kUtpHeaderSize;
+    const std::uint8_t *end = reinterpret_cast<const std::uint8_t *>(buf) + len;
+    std::uint8_t extension = hdr.ext;
+    const std::uint8_t *selackPtr = nullptr;
+    std::uint8_t selackLen = 0;
+    while (extension != 0) {
+        if (end - cursor < 2) {
+            return true;
+        }
+        const std::uint8_t next = cursor[0];
+        const std::uint8_t extLen = cursor[1];
+        cursor += 2;
+        if (end - cursor < extLen) {
+            return true;
+        }
+        if (extension == 1) {
+            selackPtr = cursor;
+            selackLen = extLen;
+        }
+        cursor += extLen;
+        extension = next;
+    }
+    const int32_t headerBytes = static_cast<int32_t>(cursor - reinterpret_cast<const std::uint8_t *>(buf));
+
     noteActivity();
     remotePath = remote;
     replyMicro = hdr.timestamp;
-
-    // LEDBAT-style congestion control. The peer echoes the timestamp we put in
-    // the packet it is acknowledging, so (now - replyMicro) is a genuine RTT
-    // sample; queuing delay is the excess over the minimum observed RTT. The
-    // old code compared two wall-clock timestamps of our own sends, which grew
-    // monotonically with connection age and collapsed maxWindow to the floor.
     peerWindow = hdr.wndSize;
+
+    std::uint32_t ourDelayUs = 0;
+    bool haveDelay = false;
     if (hdr.replyMicro > 0) {
         const std::uint32_t nowUs = static_cast<std::uint32_t>(currentMicros() & 0xffffffffu);
         const std::uint32_t rtt = nowUs - hdr.replyMicro;
-        if (rtt <= 10000000) {  // ignore stale samples (>10s)
+        if (rtt <= 10000000) {
             if (baseDelay == 0 || rtt < baseDelay) {
                 baseDelay = rtt;
             }
-            const std::uint32_t ourDelay = rtt > baseDelay ? rtt - baseDelay : 0;
-            const std::uint32_t targetUs = static_cast<std::uint32_t>(delayTargetMs * 1000.0f);
-            if (ourDelay > targetUs && maxWindow > kMinPayloadSize * 4) {
-                maxWindow = maxWindow * 3 / 4;
-            } else if (ourDelay < targetUs) {
-                maxWindow = min(maxWindow + kMinPayloadSize, kDefaultMaxWindow * 2);
-            }
+            ourDelayUs = rtt > baseDelay ? rtt - baseDelay : 0;
+            haveDelay = true;
         }
     }
 
@@ -492,8 +867,6 @@ bool UtpStreamPrivate::handleDatagram(const char *buf, int32_t len, const Datagr
     }
 
     if (state == Socket::ConnectingState && type == ST_STATE) {
-        // Match libutp: SYN-ACK completes the active side; do not emit a STATE
-        // that reuses the next DATA sequence number.
         ackNr = static_cast<std::uint16_t>(hdr.seqNr - 1);
         enterConnected();
         return true;
@@ -510,16 +883,23 @@ bool UtpStreamPrivate::handleDatagram(const char *buf, int32_t len, const Datagr
         return true;
     }
 
+    std::uint32_t bytesAcked = 0;
     if (seqDiff(hdr.ackNr, ackNr) > 0 || hdr.ackNr == ackNr) {
-        ackPackets(hdr.ackNr);
+        bytesAcked += ackPackets(hdr.ackNr);
+    }
+    if (selackPtr && selackLen > 0) {
+        bytesAcked += selectiveAck(seqInc(hdr.ackNr, 2), selackPtr, selackLen);
+    }
+    if (bytesAcked > 0) {
+        applyCongestionControl(bytesAcked, haveDelay ? ourDelayUs : 0);
     }
 
     if (type == ST_DATA || type == ST_FIN) {
-        const int32_t payloadLen = len - static_cast<int32_t>(kUtpHeaderSize);
+        const int32_t payloadLen = len - headerBytes;
         const std::uint16_t expected = seqInc(ackNr);
         if (hdr.seqNr == expected) {
             if (payloadLen > 0) {
-                receivingBuffer.append(buf + kUtpHeaderSize, static_cast<size_t>(payloadLen));
+                receivingBuffer.append(buf + headerBytes, static_cast<size_t>(payloadLen));
             }
             ackNr = hdr.seqNr;
             while (!outOfOrder.empty()) {
@@ -534,15 +914,9 @@ bool UtpStreamPrivate::handleDatagram(const char *buf, int32_t len, const Datagr
             receivingQueueNotEmpty.set();
             sendAck();
         } else if (seqDiff(hdr.seqNr, expected) > 0) {
-            // seqDiff returns int16_t, so "> 0" already means "ahead of
-            // expected by less than half the sequence space". payloadLen is
-            // non-negative here because decodeHeader() rejected short packets.
-            outOfOrder[hdr.seqNr] = std::string(buf + kUtpHeaderSize, static_cast<size_t>(payloadLen));
+            outOfOrder[hdr.seqNr] = std::string(buf + headerBytes, static_cast<size_t>(max(payloadLen, 0)));
             sendAck();
         } else if (payloadLen > 0) {
-            // Duplicate (already received) DATA: the original ACK may have been
-            // lost, so re-ack it. Without this the sender would retransmit the
-            // packet forever and eventually hit the retransmit limit.
             sendAck();
         }
         if (type == ST_FIN) {
@@ -579,12 +953,24 @@ int32_t UtpStreamPrivate::send(const char *data, int32_t size, bool all)
 
     int count = 0;
     while (count < size) {
-        const std::uint32_t effectiveWindow = min(maxWindow, peerWindow);
-        if (curWindow >= effectiveWindow) {
+        flushNeedResend();
+        if (error != Socket::NoError) {
+            return count > 0 ? count : -1;
+        }
+        // Soft congestion window: yield when full so ACKs can land, then keep
+        // sending. Hard blocking deadlocks transferOneWay (sendall before
+        // recvall) and bidirectional sendall pairs. Flight size is still
+        // bounded in practice by LEDBAT/slow-start growth and RTO handling.
+        std::uint32_t congLimit = maxWindow;
+        if (congLimit < minPacketWindow()) {
+            congLimit = minPacketWindow();
+        }
+        if (curWindow >= congLimit) {
             flushOutgoing();
-            if (!sendingQueueNotFull.tryWait(500)) {
+            if (error != Socket::NoError) {
                 return count > 0 ? count : -1;
             }
+            Coroutine::msleep(0);
         }
         const int32_t chunk = min<int32_t>(static_cast<int32_t>(effectivePayloadSize()), size - count);
         sendPacket(ST_DATA, 0, data + count, chunk, true);
@@ -1079,7 +1465,13 @@ void UtpStream::setMaxWindow(std::uint32_t bytes)
 {
     NG_D(UtpStream);
     if (bytes >= kMinPayloadSize) {
-        d->maxWindow = bytes;
+        d->maxWindowCap = bytes;
+        if (d->maxWindow > bytes) {
+            d->maxWindow = bytes;
+        }
+        if (d->ssthresh > bytes) {
+            d->ssthresh = bytes;
+        }
     }
 }
 
@@ -1093,7 +1485,11 @@ void UtpStream::setPacketSize(std::uint32_t bytes)
 {
     NG_D(UtpStream);
     if (bytes > kUtpHeaderSize + kMinPayloadSize) {
+        const bool stillInitial = (d->maxWindow == d->packetSize && d->slowStart);
         d->packetSize = bytes;
+        if (stillInitial) {
+            d->maxWindow = bytes;
+        }
     }
 }
 

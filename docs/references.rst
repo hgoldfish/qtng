@@ -4978,7 +4978,9 @@ It does **not** expose KCP-specific APIs (``setSendBufferLimit``, ``stats``,
 ``setTearDownTime``, ikcp MTU helpers). Instead it provides BEP-29 / LEDBAT parameters:
 
 * ``setDelayTarget`` / ``delayTarget`` — LEDBAT target one-way delay (default 100 ms)
-* ``setMaxWindow`` / ``maxWindow`` — congestion window ceiling
+* ``setMaxWindow`` / ``maxWindow`` — congestion window ceiling (``setMaxWindow``)
+  and live window (``maxWindow``). New connections start at one packet and open
+  via slow start.
 * ``setPacketSize`` / ``packetSize`` / ``payloadSizeHint`` — DATA payload sizing
 * ``setReceiveBufferSize`` / ``receiveBufferSize`` — advertised receive window
 * ``setIdleTimeout`` / ``idleTimeout`` — optional idle disconnect (0 disables)
@@ -4987,7 +4989,19 @@ It does **not** expose KCP-specific APIs (``setSendBufferLimit``, ``stats``,
   ``ST_STATE``, or ``ST_RESET``.
 
 Wire protocol is µTP v1 (``ST_DATA`` / ``ST_FIN`` / ``ST_STATE`` / ``ST_RESET`` / ``ST_SYN``)
-with connection-id demultiplexing. Runtime does not depend on libutp.
+with connection-id demultiplexing. Runtime does not depend on libutp, but loss
+recovery follows the classic libutp shape:
+
+* Selective ACK (extension type 1, 4-byte bitmap, base ``ack_nr+2``) on ``ST_STATE``
+  when the receive reorder buffer is non-empty.
+* SACK-driven fast retransmit when at least three later packets are confirmed
+  (at most four packets per signal), with a 100 ms window-halving cooldown.
+* Karn RTT sampling on never-retransmitted packets; ``RTO = max(rtt + 4·rtt_var, 1s)``.
+* On RTO: collapse the congestion window to one packet, re-enter slow start
+  with a high enough ``ssthresh`` to reopen the pipe, and retransmit only the
+  oldest packet (subsequent ACKs may drive a single fast-timeout retry). The
+  congestion window is a soft send hint so ``sendall``-before-``recvall``
+  patterns cannot deadlock on a zero peer window.
 
 ``connect()`` performs a SYN/SYN-ACK handshake under a hard 10-second deadline: an
 unanswered SYN fails with ``SocketTimeoutError`` and returns to ``UnconnectedState``
