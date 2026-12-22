@@ -57,9 +57,6 @@ public:
     //   - cmd 0x01: legacy DATA; conv overlay is zeroed in place at bytes 1-4
     //   - cmd 0x02-0x04: KcpStream control
     //
-    // protocolVersion controls how ikcp output is sent:
-    //   1 (default, KcpSocket): wrap as DATA with sessionId overlaid on conv
-    //   2 (SlowSocket): strip the 4-byte conv and send [cmd][payload...] directly
     enum ProtocolVersion : std::uint8_t {
         Version1 = 1,
         Version2 = 2,
@@ -76,23 +73,12 @@ public:
     void setProtocolVersion(std::uint8_t version);
     std::uint8_t protocolVersion() const;
 
-    // When true (default), the send-budget Tuner runs and ikcp fastresend is
-    // enabled (single-path KcpSocket). Under loss without queueing delay the
-    // Tuner may apply a capped delivery-rate compensation and skip ProbeRTT
-    // so random loss does not collapse the window. When false, the Tuner does
-    // not rewrite sendBudgetSegs; fastresend becomes 10 with time-gated
-    // retransmit (multipath: reorder is not loss) and ACK/data output is
-    // split so WouldBlock backpressure can protect data segments.
-    // Accept()-ed slaves snapshot the flag at construction.
     void setTunerEnabled(bool enabled);
     bool tunerEnabled() const;
 
-    // Write sendBudgetSegs and applySendWindow(). Only succeeds when the
-    // Tuner is disabled; otherwise returns false so an external budget is
-    // not overwritten by the next Tuner period. 0 is allowed (external
-    // multipath backpressure → snd_wnd=0). Used by SLOW after converting
-    // the sum of active path sendCwndBytes into segments.
     bool setSendBudgetSegs(std::uint32_t segs);
+
+    bool setReceiveWindowSegs(std::uint32_t segs);
 
     // Memory budget for the send path (bytes). Converted to segments via
     // (mss + 72). Outstanding segments stay within this limit. The
@@ -112,9 +98,6 @@ public:
     Event busy;
     Event notBusy;
 
-    // Multipath / redundant-send heuristics: does this DatagramLink plaintext
-    // contain a control frame that should be sprayed across paths (CLOSE /
-    // KEEPALIVE / ikcp ACK)? Shares cmd constants with the wire parser.
     static bool plaintextLooksCritical(const char *data, std::int32_t size);
 
     Socket::SocketError error() const;

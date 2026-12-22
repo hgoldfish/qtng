@@ -60,10 +60,9 @@ public:
     void setTunerEnabled(bool enabled);
     bool tunerEnabled() const;
 
-    // Write sendBudgetSegs and applySendWindow(). Only succeeds when the
-    // Tuner is disabled; otherwise returns false. 0 is allowed (external
-    // multipath backpressure → snd_wnd=0).
     bool setSendBudgetSegs(quint32 segs);
+
+    bool setReceiveWindowSegs(quint32 segs);
 
     void setSendBufferLimit(quint64 bytes);
     quint64 sendBufferLimit() const;

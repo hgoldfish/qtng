@@ -474,6 +474,7 @@ void KcpStreamPrivate::applyTunerIkcpFlags()
         kcp->fastlimit = 5;
         kcp->reo_gate = 0;
         kcp->ack_split = 0;
+        kcp->ack_dup = 1;
         kcp->dead_link = 10;
     } else {
         ikcp_nodelay(kcp, -1, -1, 10, -1);
@@ -481,6 +482,7 @@ void KcpStreamPrivate::applyTunerIkcpFlags()
         kcp->fastlimit = -1;
         kcp->reo_gate = 1;
         kcp->ack_split = 1;
+        kcp->ack_dup = 0;
         kcp->dead_link = 1000;
         applyReceiveWindow();
     }
@@ -536,10 +538,6 @@ static uint32_t receiveLiveSpanSegs(const ikcpcb *kcp)
 
 void KcpStreamPrivate::applyReceiveWindow()
 {
-    // runTuner is the only thing that grows rcv_wnd, and it never runs with the
-    // tuner off, so multipath (external-budget) streams would stay at the fixed
-    // 1024. On a lossy long-RTT aggregate the receive window must span RTT plus
-    // the RTO stall of a hole; 1024 segments caps that at roughly 15 Mbit/s.
     const uint32_t rcvLimit = max(128u, memoryCapSegs);
     if (kcp->rcv_wnd > rcvLimit) {
         const uint32_t shrinkTo = max(rcvLimit, receiveLiveSpanSegs(kcp));
@@ -2111,6 +2109,23 @@ bool KcpStream::setSendBudgetSegs(uint32_t segs)
     }
 
     d->updateStatus();
+    return true;
+}
+
+bool KcpStream::setReceiveWindowSegs(uint32_t segs)
+{
+    NG_D(KcpStream);
+    ScopedLock<RLock> l(d->kcpLock);
+    if (d->tunerEnabled) {
+        return false;
+    }
+
+    const uint32_t cap = max(128u, min(d->memoryCapSegs, 65535u));
+    segs = min(cap, max(128u, segs));
+    if (d->kcp->rcv_wnd < segs) {
+        ikcp_wndsize(d->kcp, 0, static_cast<int>(segs));
+        d->kcp->probe |= IKCP_ASK_TELL;
+    }
     return true;
 }
 

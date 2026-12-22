@@ -124,6 +124,11 @@ bool KcpStream::setSendBudgetSegs(quint32 segs)
     return d_ptr->core->setSendBudgetSegs(segs);
 }
 
+bool KcpStream::setReceiveWindowSegs(quint32 segs)
+{
+    return d_ptr->core->setReceiveWindowSegs(segs);
+}
+
 void KcpStream::setSendBufferLimit(quint64 bytes)
 {
     d_ptr->core->setSendBufferLimit(bytes);

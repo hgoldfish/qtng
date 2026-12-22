@@ -310,6 +310,7 @@ struct IKCPCB
 	// before any PUSH data, so a WouldBlock-aware link can classify data by
 	// the first byte without mistaking mixed ACK+data for critical control.
 	IUINT32 ack_split;
+	IUINT32 ack_dup;
 	// Set by ikcp_flush when output returned IKCP_OUTPUT_WOULDBLOCK; cleared at
 	// the start of the next flush. While set, ikcp_check ignores segments that
 	// are already due, otherwise the caller would spin on them.

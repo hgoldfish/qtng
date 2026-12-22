@@ -4874,14 +4874,15 @@ sent or dropped UDP-style; any other return closes the session. If the link
 cannot send right now and the segment should wait for a later retransmit,
 return the datagram length.
 
-**Multipath.** Turn the Tuner off (``setTunerEnabled(false)``) and let the
-caller write ``setSendBudgetSegs``. Use ``plaintextLooksCritical`` when control
-frames should be sprayed across paths. ``KcpSocket`` defaults
-``protocolVersion`` to 1; ``SlowSocket`` uses 2.
-
 **Wrapping.** An existing ``KcpStream`` can be wrapped as a ``KcpSocket`` with
 ``wrapKcpStreamAsSocket``. Filter packets on the listening ``KcpSocket`` that
 owns the socket, via ``filter``.
+
+**Tuner.** ``setTunerEnabled`` is on by default. While it is on, the Tuner
+sizes the send budget. While it is off, ``setSendBudgetSegs`` writes that
+budget and ``setReceiveWindowSegs`` raises the receive window. Both setters
+return ``false`` while the Tuner is on. ``setReceiveWindowSegs`` only grows
+``rcv_wnd``, clamped to ``[128, min(memory cap, 65535)]``.
 
 To cap send memory, inspect window and loss, or change the idle timeout, use
 ``setSendBufferLimit``, ``stats``, and ``setTearDownTime``.
