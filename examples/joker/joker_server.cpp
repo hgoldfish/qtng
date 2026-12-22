@@ -43,7 +43,7 @@ JokerServerConfigure::JokerServerConfigure()
     , kcpPort(8000)
     , httpAddress(HostAddress::Any)
     , httpPort(8000)
-    , httpRootDir(PosixPath("./htdocs/"))
+    , httpRootDir(Path("./htdocs/"))
 {
     templateCipher.reset(new Cipher(Cipher::Chacha20, Cipher::CBC, Cipher::Encrypt));
     const string salt("3.14159265358979323846");

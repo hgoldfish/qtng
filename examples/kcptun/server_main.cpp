@@ -36,7 +36,7 @@ const char *serverUsage =
 struct ServerConfig {
     Endpoint listen;
     Endpoint target;
-    PosixPath webRoot;
+    Path webRoot;
     bool httpdMode = false;
 };
 
@@ -62,7 +62,7 @@ void exchangeSlave(shared_ptr<MultiStreamSlave> slave, const Endpoint &target)
     exchanger.exchange();
 }
 
-void serveHttpSlave(shared_ptr<MultiStreamSlave> slave, const PosixPath &webRoot)
+void serveHttpSlave(shared_ptr<MultiStreamSlave> slave, const Path &webRoot)
 {
     SimpleHttpRequestHandler handler;
     handler.setRootDir(webRoot);
@@ -95,7 +95,7 @@ protected:
                 return;
             }
             if (ctx->config.httpdMode) {
-                const PosixPath webRoot = ctx->config.webRoot;
+                const Path webRoot = ctx->config.webRoot;
                 ctx->operations.spawn([slave, webRoot] {
                     serveHttpSlave(slave, webRoot);
                 });
@@ -124,7 +124,7 @@ ParserResult parseArguments(int argc, char **argv, ServerConfig *config, string 
     config->target.host = "127.0.0.1";
     config->target.address = HostAddress("127.0.0.1");
     config->target.port = 22;
-    config->webRoot = PosixPath();
+    config->webRoot = Path();
     config->httpdMode = false;
 
     bool hasTarget = false;
@@ -178,7 +178,7 @@ ParserResult parseArguments(int argc, char **argv, ServerConfig *config, string 
             if (!takeValue(arg)) {
                 return Failed;
             }
-            PosixPath root(value);
+            Path root(value);
             if (!root.isDir() || !root.isReadable()) {
                 *errorMessage = "webroot `" + value + "` is not a readable directory.";
                 return Failed;

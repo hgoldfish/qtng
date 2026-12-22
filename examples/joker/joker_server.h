@@ -25,7 +25,7 @@ public:
 
     qtng::HostAddress httpAddress;
     std::uint16_t httpPort;
-    qtng::PosixPath httpRootDir;
+    qtng::Path httpRootDir;
 };
 
 

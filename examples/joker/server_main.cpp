@@ -116,7 +116,7 @@ static ParserResult parseArguments(const string &configFilePath, JokerServerConf
 
     const string httpRootDirStr = settings.value("http", "root");
     if (!httpRootDirStr.empty()) {
-        PosixPath rootDir(httpRootDirStr);
+        Path rootDir(httpRootDirStr);
         if (!rootDir.isReadable()) {
             *errorMessage = "the http root dir `" + httpRootDirStr + "` is not readable.";
             return Failed;
