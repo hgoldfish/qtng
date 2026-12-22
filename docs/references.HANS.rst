@@ -4436,91 +4436,28 @@ HTTP/2 的多流是为 Web 设计的：由客户端发起、一次请求一条�
 8.2 KcpStream 与 DatagramLink
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-``KcpStream``（头文件 ``qtng/kcp.h``）是传输无关的 KCP 会话核心：连接管理、
-listen/connect/accept、keepalive，以及自适应发送队列水位。它只做可靠字节流，不实现
-``SocketLike``，也不暴露 bind / 组播 / DNS / 原始 UDP 收发。
+``KcpStream``（头文件 ``qtng/kcp.h``）在 ``DatagramLink`` 上提供一条可靠字节流。
+对端用 ``DatagramPath`` 标识，同一套会话可以跑在 UDP、ICMP 或其它自定义报文通道上。
 
-底层通过精简的 ``DatagramLink``（``recvfrom`` / ``sendto`` / ``close`` / ``abort``）收发报文；
-对端身份用 ``DatagramPath`` 表示——它只是不透明路径键（``key()``），与 IP/端口无关，因此同一套
-会话逻辑可以跑在 UDP、ICMP 或其它自定义报文通道上。
+**日常 UDP。** 用 ``KcpSocket``。需要接到 ``SocketLike`` 的组件上时，对
+``KcpSocket`` 调用 ``asSocketLike``。工厂方法是 ``KcpSocket::createConnection``
+和 ``createServer``。
 
-* ``setSendBufferLimit`` / ``sendBufferLimit`` — 以**字节**计的内存预算
-  （经 ``mss+72`` 换算为段数）。生效发送窗口为
-  ``min(Tuner 额度, 该上限, rmt_wnd)``。冷启动预算为 256 段。
-* ``setTunerEnabled`` / ``tunerEnabled`` — 为 true（默认，``KcpSocket`` 使用）时，
-  内部按 BBRv1 风格每拍调整发送预算，且 ikcp ``fastresend`` 初值为 16（可按乱序
-  调整）。有丢包且无排队延迟时，Tuner 可做有上限的投递速率补偿并跳过 ProbeRTT，
-  避免随机丢包把窗口打穿。为 false 时 Tuner 不再改写 ``sendBudgetSegs``，
-  ``fastresend`` 保持 0。SLOW 多路径将其设为 false，并由外部写入预算。
-  ``accept()`` 得到的 slave 在创建时快照该标志，与 MTU 相同。
-* ``setSendBudgetSegs`` — 写入 ``sendBudgetSegs`` 并 ``applySendWindow()``。仅当
-  Tuner 已关闭时返回 true；否则返回 false，避免外部预算被下一拍 Tuner 覆盖。
-  允许 ``0``（路径 cwnd 耗尽 → ``snd_wnd=0``）。此时 ``send`` / ``sendall``
-  让出协程等待，直到窗口重新打开、连接关闭，或满 ``tearDownTime``。SLOW 传入
-  ``Σ 路径 availableSendBytes / wireSeg``。
-* ``setPacketSize`` / ``packetSize`` / ``payloadSizeHint`` — ikcp MTU。
-  ``accept()`` 得到的 slave 在**创建时**快照 master 的 MTU；之后在 master 上
-  ``setPacketSize()`` 不会回灌到已有 slave。``waitsnd()>0`` 时拒绝修改。
-* ``setTearDownTime`` / ``tearDownTime`` — 空闲 / 排空超时。
-* ``stats()`` — 只读 ``KcpStreamStats``（sndWnd、sendBudgetSegs、memoryCapSegs、
-  waitsnd、sndUna、sndNxt、sentSegs、rmtWnd、rcvWnd、rxSrtt、srttMin、mss、重传计数、
-  lossRate、deliveryBps、blockedOutputs）。
-* ``plaintextLooksCritical(data, size)`` — 静态辅助函数，供多路径/冗余发送层使用：
-  当 DatagramLink 明文为 CLOSE、KEEPALIVE、原生 ikcp ACK（``0x52``），或旧版
-  ``DATA``（``0x01``）包装且偏移 5 处 ikcp cmd 为 ACK 时返回 true。
+**自定义通道。** 自己实现 ``DatagramLink``，构造 ``KcpStream(link, sessionId)``。
+客户端 ``connect(path)``；服务端 ``markBound`` 之后 ``listen`` / ``accept``。
+``setPacketSize`` 按该通道的 MTU 设置。``sendto`` 在报文已发出、或按 UDP
+语义主动丢弃时返回长度；其它返回值会关闭会话。当前发不出去、仍希望这段留到
+下次重传时，返回报文长度。
 
-当某段重传次数达到 ``dead_link`` 时，``kcp->state`` 置为 ``-1``，``KcpStream``
-以 ``SocketTimeoutError``（``"KcpStream dead link."``）关闭。``ikcp_wndsize``
-将窗口钳制到 ``0xFFFF``；段/ACK 分配失败返回错误而不再 ``abort``。
+**多路径。** 关闭 Tuner（``setTunerEnabled(false)``），由上层写入
+``setSendBudgetSegs``。需要跨路径喷洒控制包时，用 ``plaintextLooksCritical``
+判断明文。``KcpSocket`` 默认 ``protocolVersion`` 为 1，``SlowSocket`` 为 2。
 
-``DatagramLink::sendto`` 的返回值约定：等于 ``size`` 表示已发出，或按 UDP 语义
-主动丢弃。``KcpStream`` 把其它返回值——``0``、短写或负数——一律当成硬失败并
-关闭会话。眼下发不出去、但仍希望段留在 ``snd_buf`` 等下次 RTO 的调用方，必须
-仍然返回 ``size``。
+**包装。** 已有 ``KcpStream`` 可用 ``wrapKcpStreamAsSocket`` 包成 ``KcpSocket``。
+过滤报文写在持有套接字的监听端 ``KcpSocket::filter`` 上。
 
-``DatagramLink`` 另有批量的 ``recvfrom`` 重载，与 ``Socket`` 一样返回字节数。
-基类实现只通过单包 ``recvfrom`` 读一个数据报——该调用允许阻塞到有数据为止，
-否则在会阻塞的链路上「循环收」会在中途卡死。``UdpDatagramLink`` 覆盖它，
-转交给底层 ``Socket``，并对每个数据报应用 filter。``KcpStream`` 从每个数据报的地址
-取对端身份；``DatagramPath`` 键为不透明键（无法转成 ``HostAddress``+端口）的链路
-退回 ``connect()`` 时记录的路径，因此监听（``accept()``）侧的流仍要求地址形态的路径。
-没有批量 ``sendto``：``KcpStream`` 每个 ``rawSend`` 只发一个数据报（基准测试未测出
-批量发送的吞吐收益，反而引入一次额外拷贝）。
-
-优雅 ``close()`` 最多等待 3 秒排空发送队列。``CLOSE`` 控制包仅在源 ``DatagramPath`` 与已记录
-对端路径一致时生效；其它路径发来的伪造关闭会被忽略。
-
-日常 UDP 场景请使用公开的 ``KcpSocket``（``qtng/kcp.h``）。``KcpSocket`` 内部用私有
-``UdpDatagramLink`` / ``UdpDatagramPath`` 把 ``HostAddress``+端口映射为 ``DatagramPath``。
-``asSocketLike`` 仅针对 ``KcpSocket``，不适用于 ``KcpStream``。
-
-线协议与历史 ``KcpSocket`` 实现兼容（帧类型 DATA / MULTIPATH / CLOSE / KEEPALIVE）。
-
-线成帧统一为：
-
-* DatagramLink 投递 ``[1 字节 cmd][payload...]``，不含前导 ikcp ``conv``。
-  接收缓冲区在线载荷前预留 4 字节 headroom，使原生 ikcp 命令（0x51–0x54）
-  无需拷贝即可交给 ``ikcp_input``（conv 置零）；旧版 ``DATA``（0x01）则原地
-  清零叠加的 conversation 字段。
-* KcpStream 控制包（CREATE_MULTIPATH / CLOSE / KEEPALIVE）始终在字节 1–4 携带
-  4 字节大端 ``sessionId``。构造时传入，或使用 ``setSessionId()``。
-* ``protocolVersion`` 选择 ikcp 输出格式：版本 1（``KcpSocket`` 默认）将段包装为
-  ``DATA`` 并在 conv 上叠加 ``sessionId``；版本 2（``SlowSocket`` 默认）剥掉
-  4 字节 ``conv``，直接发送 ``[cmd][payload...]``。对端按入站线格式协商为
-  ``min(local, peer)``。ACK 始终使用上游 ikcp 的逐段 ``IKCP_CMD_ACK``（0x52）；
-  同一次 ``ikcp_flush`` 内的 ACK 与数据段仍可拼进同一 UDP 报文（受 MTU 限制）。
-
-每个 ``KcpStream`` 持有本会话的 ikcp 段池（经 ``ikcp_set_segment_allocator()`` 装载），
-使 ``ikcp_segment_new``/``delete`` 复用 mss 大小的段，而不是每个包调用两次
-``malloc``/``free``。该池严格 per-kcp 且无锁。``kcpSegmentOsAllocationCount()``
-返回进程内为段做出的真实堆分配次数（池未命中的次数），是供基准使用的诊断接口，
-正常使用无需关心。
-
-``wrapKcpStreamAsSocket`` 为公开 API：可将任意 ``DatagramLink`` 上的 ``KcpStream``
-包装为 ``KcpSocket``；底层非 UDP 时，仅 UDP 相关方法会失败或空操作。
-包装不会在共享链路上安装 UDP 接收 ``filter``（``accept`` 得到的 slave 与 master
-共用 ``UdpDatagramLink``）；若需过滤报文，请在持有套接字的监听端 ``KcpSocket``
-上重写 ``filter``。
+需要限制发送内存、查看窗口与丢包、或改空闲超时时，分别使用
+``setSendBufferLimit``、``stats``、``setTearDownTime``。
 
 8.2.1 UtpStream 与 UtpSocket
 +++++++++++++++++++++++++++

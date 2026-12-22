@@ -55,8 +55,8 @@ public:
     // When true (default), the send-budget Tuner runs and ikcp fastresend is
     // enabled. Under loss without queueing delay the Tuner may apply capped
     // delivery-rate compensation and skip ProbeRTT. When false, the Tuner does
-    // not rewrite sendBudgetSegs and fastresend stays 0 (multipath).
-    // Accept()-ed slaves snapshot the flag.
+    // not rewrite sendBudgetSegs; fastresend becomes 10 with time-gated
+    // retransmit. Accept()-ed slaves snapshot the flag.
     void setTunerEnabled(bool enabled);
     bool tunerEnabled() const;
 

@@ -4858,112 +4858,33 @@ case both are aborted). It is the byte-stream twin of ``DataChannel::exchange()`
 8.2 KcpStream and DatagramLink
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-``KcpStream`` (header ``qtng/kcp.h``) is the transport-agnostic KCP session core:
-connection management, listen/connect/accept, keepalive, and adaptive send-queue
-watermarks. It is a reliable byte stream only — no ``SocketLike`` adapter, and no
-bind / multicast / DNS / raw UDP I/O.
+``KcpStream`` (header ``qtng/kcp.h``) is a reliable byte stream on top of a
+``DatagramLink``. Peers are identified by ``DatagramPath``, so the same session
+can run over UDP, ICMP, or another custom datagram transport.
 
-I/O goes through a minimal ``DatagramLink`` (``recvfrom`` / ``sendto`` / ``close`` / ``abort``).
-Peers are identified by ``DatagramPath``, an opaque path key (``key()``) not tied to IP/port, so the
-same session logic can run over UDP, ICMP, or other custom datagram transports.
+**Ordinary UDP.** Use ``KcpSocket``. To plug into a ``SocketLike`` consumer,
+call ``asSocketLike`` on the ``KcpSocket``. The factories are
+``KcpSocket::createConnection`` and ``createServer``.
 
-Public knobs:
+**Custom transport.** Implement ``DatagramLink`` and construct
+``KcpStream(link, sessionId)``. The client calls ``connect(path)``; the server
+calls ``markBound``, then ``listen`` / ``accept``. Set ``setPacketSize`` to that
+transport's MTU. ``sendto`` returns the datagram length when the packet was
+sent or dropped UDP-style; any other return closes the session. If the link
+cannot send right now and the segment should wait for a later retransmit,
+return the datagram length.
 
-* ``setSendBufferLimit`` / ``sendBufferLimit`` — memory budget in **bytes**
-  (converted to segments via ``mss+72``). Effective send window is
-  ``min(Tuner budget, this limit, rmt_wnd)``. Cold-start budget is 256 segments.
-* ``setTunerEnabled`` / ``tunerEnabled`` — when true (default, used by
-  ``KcpSocket``), an internal BBRv1-style send-budget Tuner runs each period
-  and ikcp ``fastresend`` starts at 16 (may adapt from reorder). Under loss
-  without queueing delay the Tuner may apply a capped delivery-rate
-  compensation and skip ProbeRTT so random loss does not collapse the window.
-  When false, the Tuner does not rewrite ``sendBudgetSegs`` and ``fastresend``
-  stays 0. SLOW multipath sets this to false and drives the budget from
-  outside. ``accept()`` slaves snapshot the flag at construction, like MTU.
-* ``setSendBudgetSegs`` — write ``sendBudgetSegs`` and ``applySendWindow()``.
-  Returns true only when the Tuner is disabled; otherwise returns false so an
-  external budget is not overwritten by the next Tuner period. ``0`` is allowed
-  (path cwnd exhausted → ``snd_wnd=0``). ``send`` / ``sendall`` then yield until
-  the window reopens, the connection closes, or ``tearDownTime`` elapses.
-  SLOW passes ``Σ path availableSendBytes / wireSeg``.
-* ``setPacketSize`` / ``packetSize`` / ``payloadSizeHint`` — ikcp MTU.
-  Accept()-ed slaves **snapshot** the master's MTU at construction; later
-  ``setPacketSize()`` on the master does not propagate to existing slaves.
-  Refused while ``waitsnd()>0``.
-* ``setTearDownTime`` / ``tearDownTime`` — idle / drain timeout.
-* ``stats()`` — read-only ``KcpStreamStats`` (sndWnd, sendBudgetSegs,
-  memoryCapSegs, waitsnd, sndUna, sndNxt, sentSegs, rmtWnd, rcvWnd, rxSrtt,
-  srttMin, mss, resend counters, lossRate, deliveryBps, blockedOutputs).
-* ``plaintextLooksCritical(data, size)`` — static helper for multipath /
-  redundant-send layers: true when the DatagramLink plaintext is CLOSE,
-  KEEPALIVE, native ikcp ACK (``0x52``), or a legacy ``DATA`` (``0x01``)
-  wrapper whose ikcp cmd at offset 5 is ACK.
+**Multipath.** Turn the Tuner off (``setTunerEnabled(false)``) and let the
+caller write ``setSendBudgetSegs``. Use ``plaintextLooksCritical`` when control
+frames should be sprayed across paths. ``KcpSocket`` defaults
+``protocolVersion`` to 1; ``SlowSocket`` uses 2.
 
-When a segment hits ``dead_link`` retransmits, ``kcp->state`` becomes ``-1`` and
-``KcpStream`` closes with ``SocketTimeoutError`` (``"KcpStream dead link."``).
-``ikcp_wndsize`` clamps windows to ``0xFFFF``; OOM on segment/ACK allocation
-returns an error instead of aborting.
+**Wrapping.** An existing ``KcpStream`` can be wrapped as a ``KcpSocket`` with
+``wrapKcpStreamAsSocket``. Filter packets on the listening ``KcpSocket`` that
+owns the socket, via ``filter``.
 
-``DatagramLink::sendto`` return values: ``size`` means the datagram was queued
-or intentionally dropped (UDP-style). ``KcpStream`` treats any other return —
-``0``, a short write, or negative — as a hard failure and closes the session.
-Callers that cannot send now, but still want the segment kept in ``snd_buf``
-for a later RTO, must return ``size``.
-
-``DatagramLink`` also has a batch ``recvfrom`` overload that, like ``Socket``'s,
-returns a byte count. The base implementation reads exactly one datagram through
-the single-datagram ``recvfrom``, which is allowed to block until one is
-available; a looping default would stall mid-batch on such a link.
-``UdpDatagramLink`` overrides it to delegate to the underlying ``Socket`` (and
-applies its filter per datagram). ``KcpStream`` takes the peer identity from each
-datagram's address; a link whose ``DatagramPath`` key is opaque (not convertible
-to ``HostAddress``+port) falls back to the path recorded by ``connect()``, so a
-listening (``accept()``) stream still requires address-shaped paths. There is no
-batch ``sendto``: ``KcpStream``
-sends one datagram per ``rawSend`` (the benchmark found no throughput gain from
-batching sends, and it forced an extra copy).
-
-Graceful ``close()`` waits up to 3 seconds for the send queue to drain. A ``CLOSE`` control
-packet is accepted only when its source ``DatagramPath`` matches the recorded peer path;
-spoofed closes from other paths are ignored.
-
-For ordinary UDP use ``KcpSocket`` (``qtng/kcp.h``). Internally it maps ``HostAddress``+port to
-``DatagramPath`` via private ``UdpDatagramLink`` / ``UdpDatagramPath``.
-``asSocketLike`` applies to ``KcpSocket`` only, not ``KcpStream``.
-
-The wire protocol is compatible with the historical ``KcpSocket`` framing
-(DATA / MULTIPATH / CLOSE / KEEPALIVE).
-
-Wire framing is unified:
-
-* DatagramLink delivers ``[1-byte cmd][payload...]`` with no leading ikcp ``conv``.
-  The receive path reserves four bytes of headroom before the wire payload so
-  native ikcp commands (0x51–0x54) can be passed to ``ikcp_input`` with a zero
-  ``conv`` without copying; legacy ``DATA`` (0x01) zeroes the overlaid
-  conversation field in place.
-* KcpStream control packets (CREATE_MULTIPATH / CLOSE / KEEPALIVE) always carry a
-  4-byte big-endian ``sessionId`` at bytes 1–4. Pass the id to the constructor or
-  use ``setSessionId()``.
-* ``protocolVersion`` selects the ikcp output format: version 1 (``KcpSocket``
-  default) wraps segments as ``DATA`` with ``sessionId`` on the conv field;
-  version 2 (``SlowSocket`` default) strips the four-byte ``conv`` and sends
-  ``[cmd][payload...]``. Peers negotiate to ``min(local, peer)`` from the wire
-  format of incoming packets. ACKs always use upstream ikcp's per-segment
-  ``IKCP_CMD_ACK`` (0x52); ACK and data segments in the same ``ikcp_flush`` can
-  still share one UDP datagram subject to the MTU.
-
-Each ``KcpStream`` owns a per-session pool of ikcp segments (installed through
-``ikcp_set_segment_allocator()``), so ``ikcp_segment_new``/``delete`` recycle
-mss-sized segments instead of calling ``malloc``/``free`` twice per packet. The
-pool is strictly per-kcp and lock-free. ``kcpSegmentOsAllocationCount()`` returns
-the process-wide number of real heap allocations made for segments (pool
-misses); it is a diagnostic used by benchmarks and is unnecessary in normal use.
-
-``wrapKcpStreamAsSocket`` is public: wrap any ``KcpStream`` (any ``DatagramLink``)
-as a ``KcpSocket``. UDP-only methods fail or no-op when the link is not UDP.
-Wrapping does not install a UDP recv ``filter`` on the shared link (accepted slave
-streams share the master's ``UdpDatagramLink``); override ``filter`` on the
-listening ``KcpSocket`` that owns the socket instead.
+To cap send memory, inspect window and loss, or change the idle timeout, use
+``setSendBufferLimit``, ``stats``, and ``setTearDownTime``.
 
 8.2.1 UtpStream and UtpSocket
 ++++++++++++++++++++++++++++

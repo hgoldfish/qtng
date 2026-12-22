@@ -18,7 +18,7 @@ QTNG_NAMESPACE_BEGIN
 // by one in toQtStats() (qt/src/kcp.cpp). Adding a field here without adding it
 // there drops it silently.
 struct KcpStreamStats {
-    std::uint32_t sndWnd;          // effective send window = min(Tuner budget, mem, rmt) (segments)
+    std::uint32_t sndWnd;          // ikcp snd_wnd after budget, hole span, rmt_wnd (segments)
     std::uint32_t sendBudgetSegs;  // Tuner window budget (segments)
     std::uint32_t memoryCapSegs;   // memory budget converted to segments
     std::uint32_t rtoResends;      // cumulative RTO retransmits (kcp->xmit)
@@ -90,12 +90,14 @@ public:
     // Write sendBudgetSegs and applySendWindow(). Only succeeds when the
     // Tuner is disabled; otherwise returns false so an external budget is
     // not overwritten by the next Tuner period. 0 is allowed (external
-    // multipath backpressure → snd_wnd=0). Used by SLOW after summing
-    // per-path availableSendBytes into segments.
+    // multipath backpressure → snd_wnd=0). Used by SLOW after converting
+    // the sum of active path sendCwndBytes into segments.
     bool setSendBudgetSegs(std::uint32_t segs);
 
     // Memory budget for the send path (bytes). Converted to segments via
-    // (mss + 72). Effective snd_wnd is min(BDP budget, this limit, rmt_wnd).
+    // (mss + 72). Outstanding segments stay within this limit. The
+    // sequence-span snd_wnd is not clipped by it, so a hole can still be
+    // repaired. 0 restores the default.
     void setSendBufferLimit(std::uint64_t bytes);
     std::uint64_t sendBufferLimit() const;
     // MTU for ikcp segments. Default 1400. Accept()-ed slaves snapshot the

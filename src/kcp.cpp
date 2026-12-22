@@ -63,11 +63,11 @@ static bool isIkcpCommand(uint8_t cmd)
 
 class SlaveKcpStreamPrivate;
 static constexpr uint32_t kDefaultMtu = 1400;
-static constexpr uint64_t kDefaultSendBufferLimit = 16ull * 1024ull * 1024ull;
+static constexpr uint64_t kDefaultSendBufferLimit = 64ull * 1024ull * 1024ull;
 static constexpr uint32_t kInitialSendBudgetSegs = 256;
 static constexpr uint32_t kSegOverheadBytes = 72;
 static constexpr size_t kReorderSampleCap = 32;
-static constexpr uint32_t kExternalRecvWndSegs = 16384;  // capped by memoryCapSegs (~11.8k at 16 MiB)
+static constexpr uint32_t kExternalRecvWndSegs = 16384;
 
 static constexpr size_t kRecvBatchSize = 32;
 
@@ -77,6 +77,8 @@ static constexpr double kBbrCwndGain = 2.0;
 static constexpr double kBbrDrainGain = 1.0;
 
 static constexpr double kBbrStartupGain = 2.885;
+
+static constexpr int kTunerFastResend = 5;
 
 static constexpr double kBbrBwGrowThresh = 1.25;
 static constexpr uint32_t kBbrFullBwRounds = 3;
@@ -204,7 +206,7 @@ struct KcpTuner {
     uint32_t lastSndUna = 0;
     uint32_t lastLossRto = 0;
     uint32_t lastSentSegs = 0;
-    uint32_t lastFastResend = 16;
+    uint32_t lastFastResend = static_cast<uint32_t>(kTunerFastResend);
     uint32_t inflateStreak = 0;
     double lossRate = 0;
     uint32_t srttMin = 0;
@@ -467,8 +469,8 @@ void KcpStreamPrivate::applyTunerIkcpFlags()
         return;
     }
     if (tunerEnabled) {
-        ikcp_nodelay(kcp, -1, -1, 16, -1);
-        tuner.lastFastResend = 16;
+        ikcp_nodelay(kcp, -1, -1, kTunerFastResend, -1);
+        tuner.lastFastResend = static_cast<uint32_t>(kTunerFastResend);
         kcp->fastlimit = 5;
         kcp->reo_gate = 0;
         kcp->ack_split = 0;
@@ -494,6 +496,7 @@ void KcpStreamPrivate::applyFixedPolicy(uint32_t mtu)
     segmentPool.setClassSize(sizeof(IKCPSEG) + kcp->mss);
     kcp->rx_minrto = 30;
     recalculateMemoryCap();
+    applyReceiveWindow();
     applyTunerIkcpFlags();
     applySendWindow();
 }
@@ -515,16 +518,40 @@ void KcpStreamPrivate::recalculateMemoryCap()
     memoryCapSegs = static_cast<uint32_t>(segs);
 }
 
+static uint32_t receiveLiveSpanSegs(const ikcpcb *kcp)
+{
+    uint32_t span = 0;
+    for (const struct IQUEUEHEAD *p = kcp->rcv_buf.next; p != &kcp->rcv_buf; p = p->next) {
+        const IKCPSEG *seg = iqueue_entry(p, const IKCPSEG, node);
+        const int32_t ahead = static_cast<int32_t>(seg->sn - kcp->rcv_nxt);
+        if (ahead >= 0) {
+            const uint32_t one = static_cast<uint32_t>(ahead) + 1u;
+            if (one > span) {
+                span = one;
+            }
+        }
+    }
+    return span;
+}
+
 void KcpStreamPrivate::applyReceiveWindow()
 {
     // runTuner is the only thing that grows rcv_wnd, and it never runs with the
     // tuner off, so multipath (external-budget) streams would stay at the fixed
     // 1024. On a lossy long-RTT aggregate the receive window must span RTT plus
     // the RTO stall of a hole; 1024 segments caps that at roughly 15 Mbit/s.
+    const uint32_t rcvLimit = max(128u, memoryCapSegs);
+    if (kcp->rcv_wnd > rcvLimit) {
+        const uint32_t shrinkTo = max(rcvLimit, receiveLiveSpanSegs(kcp));
+        if (kcp->rcv_wnd > shrinkTo) {
+            ikcp_wndsize(kcp, 0, static_cast<int>(shrinkTo));
+            kcp->probe |= IKCP_ASK_TELL;
+        }
+    }
     if (tunerEnabled) {
         return;
     }
-    const uint32_t target = max<uint32_t>(1024u, min<uint32_t>(memoryCapSegs, kExternalRecvWndSegs));
+    const uint32_t target = min(rcvLimit, kExternalRecvWndSegs);
     if (kcp->rcv_wnd < target) {
         ikcp_wndsize(kcp, 0, static_cast<int>(target));
         kcp->probe |= IKCP_ASK_TELL;
@@ -534,29 +561,26 @@ void KcpStreamPrivate::applyReceiveWindow()
 void KcpStreamPrivate::applySendWindow()
 {
     // App backpressure (updateStatus) and ikcp flight share the same limit:
-    // snd_wnd = min(Tuner budget, memory cap, peer rmt_wnd). rcv_wnd is independent.
+    // outstanding segments stay within min(budget, memory cap), while
+    // snd_wnd = min(budget + hole compensation, peer rmt_wnd, window ceiling).
+    // The memory cap must not clip hole compensation: selectively acked
+    // segments still occupy snd_nxt - snd_una, and clipping that span stalls
+    // the sender until the hole is repaired.
+    // rcv_wnd is independent.
     // Must re-run whenever rmt_wnd moves — otherwise a peer window open stays
     // invisible until the next Tuner period (up to ~1s).
-    //
-    // Loss does not subtract from this: the budget itself is the only window
-    // signal, and it is sized from the bandwidth estimate rather than from the
-    // loss rate (see KcpTuner and stepKcpSendBudgetBbr).
-    //
-    // External budget (tuner off) counts segments actually in flight, but ikcp's
-    // window is the sequence span snd_nxt - snd_una. Segments selectively acked
-    // behind a lost one keep occupying that span until the hole is repaired (an
-    // RTO later on lossy multipath), so they are added back; otherwise every hole
-    // shrinks the usable window and the stream stalls on it.
-    uint64_t budget = sendBudgetSegs;
-    if (!tunerEnabled && budget > 0) {
+    kcp->snd_buf_limit = memoryCapSegs;
+    uint64_t budget = min<uint64_t>(sendBudgetSegs, memoryCapSegs);
+    uint32_t sndTarget = 0;
+    if (budget > 0) {
         const uint32_t span = kcp->snd_nxt - kcp->snd_una;
         const uint32_t outstanding = static_cast<uint32_t>(kcp->nsnd_buf);
         if (span > outstanding) {
             budget += span - outstanding;
         }
     }
-    const uint32_t sndTarget = static_cast<uint32_t>(min<uint64_t>(
-            {0xFFFFu, budget, memoryCapSegs, max<uint64_t>(static_cast<uint32_t>(kcp->rmt_wnd), 8u)}));
+    sndTarget = static_cast<uint32_t>(min<uint64_t>(
+            {0xFFFFu, budget, max<uint64_t>(static_cast<uint32_t>(kcp->rmt_wnd), 8u)}));
     if (kcp->snd_wnd == sndTarget) {
         return;
     }
@@ -694,7 +718,6 @@ void KcpStreamPrivate::runTuner(uint64_t now)
     }
     if (tuner.state == BbrState::Startup) {
         if (!appLimited && btlBps > 0) {
-
             if (btlBps >= tuner.fullBwBaseline * kBbrBwGrowThresh) {
                 tuner.fullBwBaseline = btlBps;
                 tuner.fullBwCount = 0;
@@ -704,10 +727,8 @@ void KcpStreamPrivate::runTuner(uint64_t now)
             }
         }
     } else if (tuner.state == BbrState::Drain) {
-
         if (inflight <= bdpSegs) {
             tuner.state = BbrState::ProbeBw;
-
             if (tuner.probeCeiling == 0) {
                 tuner.probeCeiling = static_cast<uint32_t>(min<double>(memoryCapSegs,
                         static_cast<double>(bdpSegs) * kBbrCwndGain + 0.999));
@@ -767,7 +788,6 @@ void KcpStreamPrivate::runTuner(uint64_t now)
         sendBudgetSegs = stepKcpSendBudgetBbr(sendBudgetSegs, targetSegs, memoryCapSegs, appLimited,
                                              startupGrow, kBbrMinSegs);
     }
-
     if (haveNewReorder) {
         const uint32_t reorderMs = reorderP95Us(tuner) / 1000u;
         const uint32_t interval = max<uint32_t>(static_cast<uint32_t>(kcp->interval), 1u);
@@ -790,9 +810,10 @@ void KcpStreamPrivate::runTuner(uint64_t now)
         const double rcvBdpBytes = rcvRateBps * static_cast<double>(srttForBdp) / 8000.0;
         rcvBdpSegs = max(8u, static_cast<uint32_t>(rcvBdpBytes / segBytes + 0.999));
     }
+    applyReceiveWindow();
     if (rcvRateBps > 0) {
-        const uint32_t computed = min(0xFFFFu, max(128u ,
-                                                  min(memoryCapSegs, (rcvBdpSegs * 3) / 2)));
+        const uint32_t rcvLimit = max(128u, memoryCapSegs);
+        const uint32_t computed = min(rcvLimit, max(128u, rcvBdpSegs * 4u));
         if (computed > kcp->rcv_wnd && (computed - kcp->rcv_wnd) * 5 >= kcp->rcv_wnd) {
             ikcp_wndsize(kcp, 0, static_cast<int>(computed));
             kcp->probe |= IKCP_ASK_TELL;
@@ -853,7 +874,7 @@ int32_t KcpStreamPrivate::send(const char *data, int32_t size, bool all)
             ScopedLock<RLock> l(kcpLock);
             applySendWindow();
 
-            const uint32_t sndWnd = kcp->snd_wnd;
+            const uint32_t sndWnd = min(kcp->snd_wnd, memoryCapSegs);
             const int waiting = ikcp_waitsnd(kcp);
             mss = kcp->mss;
             if (sndWnd == 0) {
@@ -954,6 +975,7 @@ int32_t KcpStreamPrivate::recv(char *data, int32_t size, bool all)
                 ScopedLock<RLock> l(kcpLock);
                 const int readBytes = ikcp_recv(kcp, data, size);
                 if (readBytes > 0) {
+                    applyReceiveWindow();
                     return readBytes;
                 }
             }
@@ -962,6 +984,9 @@ int32_t KcpStreamPrivate::recv(char *data, int32_t size, bool all)
             {
                 ScopedLock<RLock> l(kcpLock);
                 readBytes = ikcp_recv(kcp, &buf[0], buf.size());
+                if (readBytes > 0) {
+                    applyReceiveWindow();
+                }
             }
             assert(readBytes == peeksize);
             receivingBuffer.append(buf);
@@ -995,6 +1020,8 @@ bool KcpStreamPrivate::handleDatagram(char *buf, uint32_t len, const DatagramPat
         int result;
         {
             ScopedLock<RLock> l(kcpLock);
+            const uint64_t now = static_cast<uint64_t>(utils::DateTime::currentMSecsSinceEpoch());
+            kcp->current = static_cast<uint32_t>(now - zeroTimestamp);
             result = ikcp_input(kcp, segment, static_cast<long>(segmentLen));
         }
         if (result < 0) {
@@ -1125,8 +1152,13 @@ void KcpStreamPrivate::doUpdate()
 
         updateStatus();
 
-        uint32_t ts = ikcp_check(kcp, current);
-        uint32_t interval = ts - current;
+        uint32_t ts = 0;
+        uint32_t interval = 0;
+        {
+            ScopedLock<RLock> l(kcpLock);
+            ts = ikcp_check(kcp, current);
+            interval = ts - current;
+        }
         if (interval > 0) {
             forceToUpdate.close();
             forceToUpdate.tryWait(interval);
@@ -1156,7 +1188,7 @@ void KcpStreamPrivate::updateStatus()
         ScopedLock<RLock> l(kcpLock);
         applySendWindow();
         sendingQueueSize = ikcp_waitsnd(kcp);
-        sndWnd = kcp->snd_wnd;
+        sndWnd = min(kcp->snd_wnd, memoryCapSegs);
     }
     if (sendingQueueSize <= 0) {
         sendingQueueEmpty.set();
