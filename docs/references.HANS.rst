@@ -4452,11 +4452,6 @@ HTTP/2 的多流是为 Web 设计的：由客户端发起、一次请求一条�
 **包装。** 已有 ``KcpStream`` 可用 ``wrapKcpStreamAsSocket`` 包成 ``KcpSocket``。
 过滤报文写在持有套接字的监听端 ``KcpSocket::filter`` 上。
 
-**Tuner。** ``setTunerEnabled`` 默认打开。打开时由 Tuner 决定发送预算。
-关闭后，``setSendBudgetSegs`` 写入发送预算，``setReceiveWindowSegs`` 抬高接收窗口。
-Tuner 打开时这两个 setter 都返回 ``false``。``setReceiveWindowSegs`` 只升不降，
-并把 ``rcv_wnd`` 钳在 ``[128, min(内存上限, 65535)]``。
-
 需要限制发送内存、查看窗口与丢包、或改空闲超时时，分别使用
 ``setSendBufferLimit``、``stats``、``setTearDownTime``。
 

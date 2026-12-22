@@ -4878,12 +4878,6 @@ return the datagram length.
 ``wrapKcpStreamAsSocket``. Filter packets on the listening ``KcpSocket`` that
 owns the socket, via ``filter``.
 
-**Tuner.** ``setTunerEnabled`` is on by default. While it is on, the Tuner
-sizes the send budget. While it is off, ``setSendBudgetSegs`` writes that
-budget and ``setReceiveWindowSegs`` raises the receive window. Both setters
-return ``false`` while the Tuner is on. ``setReceiveWindowSegs`` only grows
-``rcv_wnd``, clamped to ``[128, min(memory cap, 65535)]``.
-
 To cap send memory, inspect window and loss, or change the idle timeout, use
 ``setSendBufferLimit``, ``stats``, and ``setTearDownTime``.
 
