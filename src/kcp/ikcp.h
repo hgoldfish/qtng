@@ -331,8 +331,10 @@ struct IKCPCB
 	char *last_ack;
 	IUINT32 last_ack_len;
 	IUINT32 last_ack_cap;
+	IUINT32 last_ack_ts;
 	struct IKCPSEG **rcv_slots;
 	IUINT32 rcv_slot_cap;
+	IUINT32 rcv_live_span;
 	struct IKCPSEG **snd_slots;
 	IUINT32 snd_slot_cap;
 	void *user;
