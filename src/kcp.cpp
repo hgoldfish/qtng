@@ -2092,6 +2092,13 @@ bool KcpStream::tunerEnabled() const
     return d->tunerEnabled;
 }
 
+void KcpStream::setNoDelay(int nodelay, int interval, int resend, int nc)
+{
+    NG_D(KcpStream);
+    ScopedLock<RLock> l(d->kcpLock);
+    ikcp_nodelay(d->kcp, nodelay, interval, resend, nc);
+}
+
 bool KcpStream::setSendBudgetSegs(uint32_t segs)
 {
     NG_D(KcpStream);

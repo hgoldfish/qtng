@@ -4453,7 +4453,10 @@ HTTP/2 的多流是为 Web 设计的：由客户端发起、一次请求一条�
 过滤报文写在持有套接字的监听端 ``KcpSocket::filter`` 上。
 
 需要限制发送内存、查看窗口与丢包、或改空闲超时时，分别使用
-``setSendBufferLimit``、``stats``、``setTearDownTime``。
+``setSendBufferLimit``、``stats``、``setTearDownTime``。``setNoDelay`` 导出
+``ikcp_nodelay`` 的能力：nodelay、更新间隔、快速重传阈值、关闭拥塞控制开关；
+负值参数保持该项不变。Tuner 打开时由它管理快速重传阈值；关闭 Tuner 后，
+``setNoDelay(-1, -1, 0, -1)`` 可关闭快速重传。
 
 8.2.1 UtpStream 与 UtpSocket
 +++++++++++++++++++++++++++

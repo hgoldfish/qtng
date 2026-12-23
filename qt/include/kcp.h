@@ -60,6 +60,11 @@ public:
     void setTunerEnabled(bool enabled);
     bool tunerEnabled() const;
 
+    // Mirrors ikcp_nodelay(): negative arguments leave that parameter
+    // unchanged. The Tuner owns resend while enabled; disable the Tuner first
+    // to pin a threshold (0 disables fast retransmit).
+    void setNoDelay(int nodelay, int interval, int resend, int nc);
+
     bool setSendBudgetSegs(quint32 segs);
 
     bool setReceiveWindowSegs(quint32 segs);

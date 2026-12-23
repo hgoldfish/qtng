@@ -76,6 +76,12 @@ public:
     void setTunerEnabled(bool enabled);
     bool tunerEnabled() const;
 
+    // Mirrors ikcp_nodelay(): nodelay 0/1, interval ms, resend threshold
+    // (0 disables fast retransmit), nc 0/1 no congestion control. Negative
+    // arguments leave that parameter unchanged. While the Tuner is enabled it
+    // owns resend; disable the Tuner first to pin the threshold.
+    void setNoDelay(int nodelay, int interval, int resend, int nc);
+
     bool setSendBudgetSegs(std::uint32_t segs);
 
     bool setReceiveWindowSegs(std::uint32_t segs);

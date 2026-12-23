@@ -119,6 +119,11 @@ bool KcpStream::tunerEnabled() const
     return d_ptr->core->tunerEnabled();
 }
 
+void KcpStream::setNoDelay(int nodelay, int interval, int resend, int nc)
+{
+    d_ptr->core->setNoDelay(nodelay, interval, resend, nc);
+}
+
 bool KcpStream::setSendBudgetSegs(quint32 segs)
 {
     return d_ptr->core->setSendBudgetSegs(segs);

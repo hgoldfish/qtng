@@ -4879,7 +4879,12 @@ return the datagram length.
 owns the socket, via ``filter``.
 
 To cap send memory, inspect window and loss, or change the idle timeout, use
-``setSendBufferLimit``, ``stats``, and ``setTearDownTime``.
+``setSendBufferLimit``, ``stats``, and ``setTearDownTime``. ``setNoDelay``
+exposes ``ikcp_nodelay``: nodelay, update interval, fast-resend threshold, and
+no-congestion-control flag; negative arguments leave that parameter unchanged.
+While the Tuner is enabled it owns the fast-resend threshold. After
+``setTunerEnabled(false)``, ``setNoDelay(-1, -1, 0, -1)`` disables fast
+retransmit.
 
 8.2.1 UtpStream and UtpSocket
 ++++++++++++++++++++++++++++
