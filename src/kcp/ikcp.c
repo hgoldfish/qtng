@@ -623,7 +623,7 @@ static void ikcp_shrink_buf(ikcpcb *kcp)
 static IUINT32 ikcp_reo_wnd(const ikcpcb *kcp)
 {
 	IUINT32 lo = _imax_(2 * kcp->interval, (IUINT32)kcp->rx_srtt / 8);
-	IUINT32 hi = _imax_(lo, (IUINT32)kcp->rx_srtt);
+	IUINT32 hi = _imax_(lo, (IUINT32)kcp->rx_srtt * 2);
 	return _ibound_(lo, kcp->reo_wnd, hi);
 }
 
@@ -644,8 +644,8 @@ static void ikcp_reo_sample(ikcpcb *kcp, const IKCPSEG *seg)
 	} else {
 		kcp->reo_wnd -= (kcp->reo_wnd - d) / 32;
 	}
-	if (kcp->rx_srtt > 0 && kcp->reo_wnd > (IUINT32)kcp->rx_srtt) {
-		kcp->reo_wnd = (IUINT32)kcp->rx_srtt;
+	if (kcp->rx_srtt > 0 && kcp->reo_wnd > (IUINT32)kcp->rx_srtt * 2) {
+		kcp->reo_wnd = (IUINT32)kcp->rx_srtt * 2;
 	}
 }
 
@@ -1377,7 +1377,7 @@ void ikcp_flush(ikcpcb *kcp)
 	count = kcp->ackcount;
 	{
 	int ack_blocked = 0;
-	int copies = (kcp->ack_dup && kcp->nrcv_buf > 0) ? 2 : 1;
+	int copies = 1;
 	int copy;
 	int isolate_ack = kcp->ack_split || copies > 1;
 	for (copy = 0; copy < copies && !ack_blocked; copy++) {
