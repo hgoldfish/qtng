@@ -1377,7 +1377,7 @@ void ikcp_flush(ikcpcb *kcp)
 	count = kcp->ackcount;
 	{
 	int ack_blocked = 0;
-	int copies = (kcp->ack_dup && kcp->nrcv_buf > 0) ? 2 : 1;
+	int copies = 1;
 	int copy;
 	int isolate_ack = kcp->ack_split || copies > 1;
 	for (copy = 0; copy < copies && !ack_blocked; copy++) {
