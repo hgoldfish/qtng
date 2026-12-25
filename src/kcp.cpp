@@ -86,7 +86,7 @@ static constexpr uint32_t kBbrFullBwRounds = 3;
 static constexpr uint32_t kBbrMinSegs = 8;
 
 static constexpr uint64_t kBbrProbeRttDurationMs = 200;
-static constexpr uint64_t kBbrProbeRttIntervalMs = 10000;
+static constexpr uint64_t kBbrProbeRttIntervalMs = 2000;
 
 static constexpr double kLossCompensateMaxGain = 1.5;
 
@@ -611,7 +611,7 @@ void KcpStreamPrivate::runTuner(uint64_t now)
         return;
     }
     const uint32_t srtt = kcp->rx_srtt > 0 ? static_cast<uint32_t>(kcp->rx_srtt) : 200u;
-    const uint32_t period = max(200u, min(1000u, srtt));
+    const uint32_t period = max(100u, min(500u, srtt));
 
     if (tuner.lastSampleTs != 0 && now <= tuner.lastSampleTs) {
         tuner.lastSampleTs = now;
@@ -641,11 +641,13 @@ void KcpStreamPrivate::runTuner(uint64_t now)
                 / static_cast<double>(dtMs);
         tuner.sendBw.record(sampleBps, now);
     }
-    tuner.sendBw.refresh(now, kBwWindow * static_cast<uint64_t>(period));
+    const uint64_t bwMaxAgeMs =
+            min<uint64_t>(kBwWindow * static_cast<uint64_t>(period), 3000ULL);
+    tuner.sendBw.refresh(now, bwMaxAgeMs);
 
     if (deltaSent > 0) {
         const double sampleLoss = static_cast<double>(deltaLoss) / static_cast<double>(deltaSent);
-        tuner.lossRate = tuner.lastSampleTs == 0 ? sampleLoss : (tuner.lossRate * 7.0 + sampleLoss) / 8.0;
+        tuner.lossRate = tuner.lastSampleTs == 0 ? sampleLoss : (tuner.lossRate * 3.0 + sampleLoss) / 4.0;
     }
 
     const uint32_t rcvNxt = kcp->rcv_nxt;
@@ -655,7 +657,7 @@ void KcpStreamPrivate::runTuner(uint64_t now)
                 / static_cast<double>(dtMs);
         tuner.rcvBw.record(sampleRcvBps, now);
     }
-    tuner.rcvBw.refresh(now, kBwWindow * static_cast<uint64_t>(period));
+    tuner.rcvBw.refresh(now, bwMaxAgeMs);
 
     if (kcp->rx_srtt > 0) {
         const uint32_t cur = static_cast<uint32_t>(kcp->rx_srtt);
