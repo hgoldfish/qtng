@@ -318,7 +318,7 @@ void ExchangerPrivate::in2out()
         request->abort();
         forward->abort();
     } else {
-        request->abort();
+        request->close();
         forward->close();
     }
 }
@@ -330,7 +330,7 @@ void ExchangerPrivate::out2in()
         forward->abort();
     } else {
         request->close();
-        forward->abort();
+        forward->close();
     }
 }
 

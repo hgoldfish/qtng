@@ -4842,10 +4842,8 @@ recommended above.
 +++++++++++++++
 
 ``Exchanger`` (header ``qtng/socket_utils.h``) pumps bytes in both directions between two
-``SocketLike`` peers, one coroutine per direction. A failure aborts both sides. When a direction
-reaches EOF, the socket it was reading is aborted while the socket it was writing is closed
-gracefully, so data already written is flushed. It is the byte-stream twin of
-``DataChannel::exchange()``.
+``SocketLike`` peers, one coroutine per direction, until either side closes or fails (in which
+case both are aborted). It is the byte-stream twin of ``DataChannel::exchange()``.
 
 .. class:: Exchanger
 

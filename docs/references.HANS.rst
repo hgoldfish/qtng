@@ -4421,9 +4421,8 @@ HTTP/2 的多流是为 Web 设计的：由客户端发起、一次请求一条�
 +++++++++++++++
 
 ``Exchanger``（头文件 ``qtng/socket_utils.h``）在两个 ``SocketLike`` 之间双向搬运字节，
-每个方向一个协程。出错时两侧都 abort。某个方向读到 EOF 时，被读的一侧 abort，被写的一侧
-优雅 close，以保证已经写入的数据能刷出。它是 ``DataChannel::exchange()`` 在字节流上的
-对应物。
+每个方向一个协程，直到某一侧关闭或出错（出错时两侧都 abort）。它是 ``DataChannel::exchange()``
+在字节流上的对应物。
 
 .. class:: Exchanger
 
