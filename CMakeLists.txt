@@ -217,6 +217,7 @@ set(QTNG_SRC
     src/kcp/ikcp.c
     src/kcp/ikcp.h
     src/utp.cpp
+    src/stp.cpp
     src/stun.cpp
     src/turn.cpp
     src/mdns.cpp
@@ -270,6 +271,7 @@ set(QTNG_PUBLIC_INCLUDE
     include/qtng/udp.h
     include/qtng/kcp.h
     include/qtng/utp.h
+    include/qtng/stp.h
     include/qtng/hostaddress.h
     include/qtng/network_interface.h
     include/qtng/stun.h
@@ -291,6 +293,7 @@ set(QTNG_PRIVATE_INCLUDE
     include/qtng/private/socket_p.h
     include/qtng/private/local_socket_p.h
     include/qtng/private/udp_p.h
+    include/qtng/private/stp_p.h
     include/qtng/private/kademlia_p.h
     include/qtng/private/stun_p.h
     include/qtng/private/turn_p.h
