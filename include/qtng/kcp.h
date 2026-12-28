@@ -27,6 +27,7 @@ struct KcpStreamStats {
     double lossRate;               // Tuner estimate
     double deliveryBps;            // Tuner bandwidth estimate (bits/s, windowed max)
     std::uint32_t waitsnd;         // ikcp_waitsnd: queued + in flight segments
+    std::uint32_t queuedSegs;      // segments still in snd_queue (not yet moved to snd_buf)
     std::uint32_t sndUna;          // oldest unacknowledged segment
     std::uint32_t sndNxt;          // next segment number to send
     std::uint32_t sentSegs;        // cumulative first-sends

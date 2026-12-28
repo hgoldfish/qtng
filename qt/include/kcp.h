@@ -21,6 +21,7 @@ struct KcpStreamStats {
     double lossRate;
     double deliveryBps;
     quint32 waitsnd;
+    quint32 queuedSegs;
     quint32 sndUna;
     quint32 sndNxt;
     quint32 sentSegs;

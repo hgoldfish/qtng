@@ -841,6 +841,7 @@ KcpStreamStats KcpStreamPrivate::snapshotStats() const
     s.lossRate = tuner.lossRate;
     s.deliveryBps = tuner.sendBw.maxBps;
     s.waitsnd = kcp ? static_cast<uint32_t>(ikcp_waitsnd(kcp)) : 0;
+    s.queuedSegs = kcp ? kcp->nsnd_que : 0;
     s.sndUna = kcp ? kcp->snd_una : 0;
     s.sndNxt = kcp ? kcp->snd_nxt : 0;
     s.sentSegs = kcp ? kcp->sent_segs : 0;

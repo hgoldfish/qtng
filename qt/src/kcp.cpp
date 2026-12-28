@@ -48,6 +48,7 @@ static KcpStreamStats toQtStats(const QTNG_NAMESPACE::KcpStreamStats &s)
     out.lossRate = s.lossRate;
     out.deliveryBps = s.deliveryBps;
     out.waitsnd = s.waitsnd;
+    out.queuedSegs = s.queuedSegs;
     out.sndUna = s.sndUna;
     out.sndNxt = s.sndNxt;
     out.sentSegs = s.sentSegs;
