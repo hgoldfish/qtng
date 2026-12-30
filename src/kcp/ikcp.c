@@ -279,6 +279,8 @@ ikcpcb* ikcp_create(IUINT32 conv, void *user)
 	kcp->snd_buf_limit = 0;
 	kcp->nrcv_que = 0;
 	kcp->nsnd_que = 0;
+	kcp->snd_queue_bytes = 0;
+	kcp->snd_buf_unsent_bytes = 0;
 	kcp->state = 0;
 	kcp->acklist = NULL;
 	kcp->ackblock = 0;
@@ -386,6 +388,8 @@ void ikcp_release(ikcpcb *kcp)
 		kcp->nsnd_buf = 0;
 		kcp->nrcv_que = 0;
 		kcp->nsnd_que = 0;
+		kcp->snd_queue_bytes = 0;
+		kcp->snd_buf_unsent_bytes = 0;
 		kcp->ackcount = 0;
 		kcp->buffer = NULL;
 		kcp->acklist = NULL;
@@ -537,6 +541,7 @@ int ikcp_send(ikcpcb *kcp, const char *buffer, int len)
 				}
 				seg->len = old->len + extend;
 				seg->frg = 0;
+				kcp->snd_queue_bytes += (IUINT64)extend;
 				len -= extend;
 				iqueue_del_init(&old->node);
 				ikcp_segment_delete(kcp, old);
@@ -575,6 +580,7 @@ int ikcp_send(ikcpcb *kcp, const char *buffer, int len)
 		iqueue_init(&seg->node);
 		iqueue_add_tail(&seg->node, &kcp->snd_queue);
 		kcp->nsnd_que++;
+		kcp->snd_queue_bytes += (IUINT64)size;
 		if (buffer) {
 			buffer += size;
 		}
@@ -786,6 +792,7 @@ static void ikcp_parse_ack(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
 		if (seg->xmit == 1 || _itimediff(ts, seg->ts) < 0) {
 			ikcp_reo_sample(kcp, seg);
 		}
+		if (seg->xmit == 0) kcp->snd_buf_unsent_bytes -= seg->len;
 		ikcp_snd_slot_clear(kcp, seg);
 		iqueue_del(&seg->node);
 		ikcp_note_seg_retired(kcp, seg);
@@ -801,6 +808,7 @@ static void ikcp_parse_una(ikcpcb *kcp, IUINT32 una)
 		IKCPSEG *seg = iqueue_entry(p, IKCPSEG, node);
 		next = p->next;
 		if (_itimediff(una, seg->sn) > 0) {
+			if (seg->xmit == 0) kcp->snd_buf_unsent_bytes -= seg->len;
 			ikcp_snd_slot_clear(kcp, seg);
 			iqueue_del(p);
 			ikcp_note_seg_retired(kcp, seg);
@@ -1305,7 +1313,10 @@ static void ikcp_pending_rollback(ikcpcb *kcp, const IKCPPENDING *pend)
 	seg->ts = pend->ts;
 	seg->wnd = pend->wnd;
 	seg->una = pend->una;
-	if (pend->kind == IKCP_SENT_FIRST) kcp->sent_segs--;
+	if (pend->kind == IKCP_SENT_FIRST) {
+		kcp->sent_segs--;
+		kcp->snd_buf_unsent_bytes += seg->len;
+	}
 	else if (pend->kind == IKCP_SENT_RTO) kcp->xmit--;
 	else kcp->xmit_fast--;
 }
@@ -1500,6 +1511,8 @@ void ikcp_flush(ikcpcb *kcp)
 		newseg->rto = kcp->rx_rto;
 		newseg->fastack = 0;
 		newseg->xmit = 0;
+		kcp->snd_queue_bytes -= newseg->len;
+		kcp->snd_buf_unsent_bytes += newseg->len;
 		newseg->first_fastack_ts = 0;
 		newseg->hole_ts = 0;
 	}
@@ -1530,6 +1543,7 @@ void ikcp_flush(ikcpcb *kcp)
 		if (segment->xmit == 0) {
 			needsend = 1;
 			segment->xmit++;
+			kcp->snd_buf_unsent_bytes -= segment->len;
 			kcp->sent_segs++;
 			segment->rto = kcp->rx_rto;
 			segment->resendts = current + segment->rto + rtomin;

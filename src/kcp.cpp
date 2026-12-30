@@ -1904,6 +1904,15 @@ KcpStreamStats KcpStream::stats() const
     return d->snapshotStats();
 }
 
+uint64_t KcpStream::unsentSendBytes() const
+{
+    NG_D(const KcpStream);
+    ScopedLock<RLock> l(d->kcpLock);
+    return d->kcp ? static_cast<std::uint64_t>(d->kcp->snd_queue_bytes)
+                        + static_cast<std::uint64_t>(d->kcp->snd_buf_unsent_bytes)
+                  : 0;
+}
+
 uint64_t kcpSegmentOsAllocationCount()
 {
     return g_segmentOsAllocs.load();

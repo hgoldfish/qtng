@@ -319,6 +319,10 @@ struct IKCPCB
 	IUINT32 nrcv_buf, nsnd_buf;
 	IUINT32 snd_buf_limit;
 	IUINT32 nrcv_que, nsnd_que;
+	// Exact payload-byte sums for app-limited checks: all segments in snd_queue,
+	// and snd_buf segments that never had a non-WouldBlock output (xmit == 0).
+	IUINT64 snd_queue_bytes;
+	IUINT64 snd_buf_unsent_bytes;
 	IUINT32 nodelay, updated;
 	IUINT32 ts_probe, probe_wait;
 	IUINT32 dead_link, incr;

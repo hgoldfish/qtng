@@ -102,6 +102,10 @@ public:
     void setTearDownTime(float secs);
     float tearDownTime() const;
     KcpStreamStats stats() const;
+    // Exact payload bytes accepted by KCP but not yet successfully handed to
+    // the DatagramLink: all of snd_queue plus snd_buf segments still at xmit==0.
+    // Excludes unacked segments that have already been sent (xmit > 0).
+    std::uint64_t unsentSendBytes() const;
     Event busy;
     Event notBusy;
 
